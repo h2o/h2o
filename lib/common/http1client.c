@@ -395,7 +395,7 @@ static void on_head(h2o_socket_t *sock, const char *err)
 #define MAX_HEADERS 100
     h2o_header_t *headers;
     h2o_iovec_t *header_names;
-    size_t msg_len, num_headers, i;
+    size_t msg_len, num_headers, te_index;
     h2o_socket_cb reader;
 
     h2o_timer_unlink(&client->super._timeout);
@@ -438,7 +438,8 @@ static void on_head(h2o_socket_t *sock, const char *err)
         version = 0x100 | (minor_version != 0);
 
         /* fill-in the headers */
-        for (i = 0; i != num_headers; ++i) {
+        te_index = SIZE_MAX;
+        for (size_t i = 0; i != num_headers; ++i) {
             if (src_headers[i].name_len == 0) {
                 /* reject multiline header */
                 on_error(client, h2o_httpclient_error_http1_line_folding);
@@ -457,6 +458,14 @@ static void on_head(h2o_socket_t *sock, const char *err)
             headers[i].value = h2o_iovec_init(src_headers[i].value, src_headers[i].value_len);
             headers[i].orig_name = orig_name;
             headers[i].flags = (h2o_header_flags_t){0};
+            if (token == H2O_TOKEN_TRANSFER_ENCODING) {
+                if (te_index != SIZE_MAX) {
+                    /* multiple Transfer-Encoding fields form a coding list, which we do not support */
+                    on_error(client, h2o_httpclient_error_http1_unexpected_transfer_encoding);
+                    return;
+                }
+                te_index = i;
+            }
         }
 
         if (http_status == 101) {
@@ -496,15 +505,11 @@ static void on_head(h2o_socket_t *sock, const char *err)
     /* recognize hop-by-hop response headers */
     reader = on_body_until_close;
     if (!h2o_httpclient__tunnel_is_ready(&client->super, http_status, version)) {
-        client->_do_keepalive = minor_version >= 1;
-        for (i = 0; i != num_headers; ++i) {
-            if (headers[i].name == &H2O_TOKEN_CONNECTION->buf) {
-                if (h2o_contains_token(headers[i].value.base, headers[i].value.len, H2O_STRLIT("keep-alive"), ',')) {
-                    client->_do_keepalive = 1;
-                } else {
-                    client->_do_keepalive = 0;
-                }
-            } else if (headers[i].name == &H2O_TOKEN_TRANSFER_ENCODING->buf) {
+        int keepalive = minor_version >= 1 ? 1 : 0; /* 0: might, 1: do, -1: never */
+        size_t dst_index = 0;
+        for (size_t i = 0; i != num_headers; ++i) {
+            if (i == te_index) {
+                assert(headers[i].name == &H2O_TOKEN_TRANSFER_ENCODING->buf);
                 if (h2o_memis(headers[i].value.base, headers[i].value.len, H2O_STRLIT("chunked"))) {
                     /* precond: _body_decoder.chunked is zero-filled */
                     client->_body_decoder.chunked.decoder.consume_trailer = 1;
@@ -516,18 +521,41 @@ static void on_head(h2o_socket_t *sock, const char *err)
                     return;
                 }
             } else if (headers[i].name == &H2O_TOKEN_CONTENT_LENGTH->buf) {
-                if ((client->_body_decoder.content_length.bytesleft = h2o_strtosize(headers[i].value.base, headers[i].value.len)) ==
-                    SIZE_MAX) {
+                /* if both C-L and T-E are found, drop C-L and force close */
+                if (te_index != SIZE_MAX) {
+                    keepalive = -1;
+                    continue;
+                }
+                /* reject if C-L does not parse or if they contain contradicting values */
+                size_t newly_parsed;
+                if ((newly_parsed = h2o_strtosize(headers[i].value.base, headers[i].value.len)) == SIZE_MAX ||
+                    (reader == on_body_content_length && client->_body_decoder.content_length.bytesleft != newly_parsed)) {
                     on_error(client, h2o_httpclient_error_invalid_content_length);
                     return;
                 }
-                if (reader != on_body_chunked)
-                    reader = on_body_content_length;
+                /* drop duplicate C-L */
+                if (reader == on_body_content_length)
+                    continue;
+                /* setup the content-length parser */
+                client->_body_decoder.content_length.bytesleft = newly_parsed;
+                reader = on_body_content_length;
+            } else if (headers[i].name == &H2O_TOKEN_CONNECTION->buf) {
+                if (h2o_contains_token(headers[i].value.base, headers[i].value.len, H2O_STRLIT("keep-alive"), ',')) {
+                    if (keepalive >= 0)
+                        keepalive = 1;
+                } else {
+                    keepalive = -1;
+                }
             }
+            headers[dst_index++] = headers[i];
         }
-        /* Never pool a rejected CONNECT connection; it might contain optimistically forwarded tunnel data. */
-        if (client->super.upgrade_to == h2o_httpclient_upgrade_to_connect)
+        num_headers = dst_index;
+        if (client->super.upgrade_to == h2o_httpclient_upgrade_to_connect) {
+            /* Never pool a rejected CONNECT connection; it might contain optimistically forwarded tunnel data. */
             client->_do_keepalive = 0;
+        } else {
+            client->_do_keepalive = keepalive == 1;
+        }
     }
 
     client->state.res = STREAM_STATE_BODY;
