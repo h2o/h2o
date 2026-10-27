@@ -33,6 +33,8 @@ my ($v6_guard, $v6_port) = create_listener("::1")
     or plan skip_all => "IPv6 may not be available:$!";
 my ($v4_guard, $v4_port) = create_listener("127.0.0.1")
     or die "failed to create IPv4 listener:$!";
+my $v6_refused_port = closed_port("::1");
+my $v4_refused_port = closed_port("127.0.0.1");
 my $blackhole_ip_v4 = find_blackhole_ip();
 my $quic_port = empty_port({
     host  => "127.0.0.1",
@@ -120,6 +122,13 @@ foreach_http(sub {
     subtest "v4-blackhole -> v6" => sub {
         $check_access->("4$blackhole_ipv4_dash.p$v4_port.4127-0-0-1.d600.p$v6_port.6--1", "::1", [1, 2]);
     };
+    # connection attempts that fail before the connection attempt delay
+    subtest "v6-refused -> v4" => sub {
+        $check_access->("p$v6_refused_port.6--1.p$v4_port.4127-0-0-1", "127.0.0.1", [0, 0.5]);
+    };
+    subtest "v4-refused -> name-resolution-delay -> v6" => sub {
+        $check_access->("p$v4_refused_port.4127-0-0-1.d600.p$v6_port.6--1", "::1", [0.5, 1]);
+    };
 });
 
 undef $server;
@@ -147,6 +156,18 @@ sub create_listener {
         make_guard(sub { kill 'KILL', $pid }),
         $listener->sockport,
     );
+}
+
+# returns a port on which nobody is listening, so that connection attempts are refused
+sub closed_port {
+    my $localhost = shift;
+    my $listener = IO::Socket::IP->new(
+        LocalHost => $localhost,
+        LocalPort => 0,
+        Type => SOCK_STREAM,
+        Listen => 5,
+    ) or die "failed to create listener on $localhost:$!";
+    $listener->sockport;
 }
 
 sub foreach_http {
