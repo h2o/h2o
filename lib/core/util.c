@@ -841,8 +841,8 @@ static void emit_server_timing_element(h2o_req_t *req, h2o_iovec_t *dst, const c
 void h2o_add_server_timing_header(h2o_req_t *req, int uses_trailer)
 {
     /* caller needs to make sure that trailers can be used */
-    if (0x101 <= req->version && req->version < 0x200)
-        assert(req->content_length == SIZE_MAX);
+    if (uses_trailer && 0x101 <= req->version && req->version < 0x200)
+        assert(req->res.content_length == SIZE_MAX);
 
     /* emit timings */
     h2o_iovec_t dst = {NULL};
