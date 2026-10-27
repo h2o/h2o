@@ -745,7 +745,7 @@ static h2o_iovec_t build_request(struct st_h2o_http1client_t *client, h2o_iovec_
     h2o_iovec_t buf;
     size_t offset = 0;
 
-    buf.len = method.len + url->path.len + url->authority.len + 512;
+    buf.len = method.len + url->path.len + url->authority.len * 2 + 512; /* authority might be emitted twice (CONNECT) */
     buf.base = h2o_mem_alloc_pool(client->super.pool, char, buf.len);
 
 #define RESERVE(sz)                                                                                                                \
