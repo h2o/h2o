@@ -152,6 +152,10 @@ static void call_proceed_req(struct st_h2o_http1client_t *client, const char *er
 
 static void on_error(struct st_h2o_http1client_t *client, const char *errstr)
 {
+    /* the connection cannot be reused, as the request or the response might have been transferred partially */
+    if (errstr != h2o_httpclient_error_is_eos)
+        client->_do_keepalive = 0;
+
     switch (client->state.res) {
     case STREAM_STATE_HEAD:
         call_on_head(client, errstr, NULL);
