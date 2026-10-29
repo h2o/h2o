@@ -381,8 +381,11 @@ static const char *init_headers(h2o_mem_pool_t *pool, h2o_headers_t *headers, co
             /* reject multiline header */
             if (src[i].name_len == 0)
                 return "line folding of header fields is not supported";
-            char orig_case[src[i].name_len];
-            /* preserve the original case */
+            /* preserve the original case; names that do not fit in the buffer on stack are copied to the pool, as the length is
+             * controlled by the client and can be as large as H2O_MAX_REQLEN */
+            char orig_case_buf[64], *orig_case = src[i].name_len <= sizeof(orig_case_buf)
+                                                     ? orig_case_buf
+                                                     : h2o_mem_alloc_pool(pool, char, src[i].name_len);
             memcpy(orig_case, src[i].name, src[i].name_len);
             /* convert to lower-case in-place */
             h2o_strtolower((char *)src[i].name, src[i].name_len);
