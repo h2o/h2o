@@ -461,6 +461,13 @@ static ssize_t expect_continuation_of_headers(struct st_h2o_http2client_conn_t *
         return H2O_HTTP2_ERROR_PROTOCOL;
     }
 
+    /* Bound the size of the header block using the same limit as the server side. As the HPACK state can be kept in sync only by
+     * decoding the entire block (RFC 9113 Section 4.3), the connection is closed. */
+    if (conn->input.headers_unparsed->size + frame.length > H2O_MAX_REQLEN) {
+        *err_desc = "header block too large";
+        return H2O_HTTP2_ERROR_ENHANCE_YOUR_CALM;
+    }
+
     h2o_buffer_reserve(&conn->input.headers_unparsed, frame.length);
     memcpy(conn->input.headers_unparsed->bytes + conn->input.headers_unparsed->size, frame.payload, frame.length);
     conn->input.headers_unparsed->size += frame.length;
