@@ -165,6 +165,50 @@ static void test_build_request(void)
     h2o_loopback_destroy(conn);
 }
 
+static void test_setenv_displaces_header(void)
+{
+    h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+    h2o_fastcgi_config_vars_t config = {5000, 0};
+    iovec_vector_t vecs;
+    size_t vec_index;
+
+    conn->req.input.method = conn->req.method = h2o_iovec_init(H2O_STRLIT("GET"));
+    conn->req.input.scheme = conn->req.scheme = &H2O_URL_SCHEME_HTTP;
+    conn->req.input.authority = conn->req.authority = h2o_iovec_init(H2O_STRLIT("localhost"));
+    conn->req.input.path = conn->req.path = h2o_iovec_init(H2O_STRLIT("/"));
+    conn->req.path_normalized = conn->req.path;
+    conn->req.query_at = SIZE_MAX;
+    conn->req.version = 0x101;
+    conn->req.hostconf = *ctx.globalconf->hosts;
+    conn->req.pathconf = conn->req.hostconf->paths.entries[0];
+    *h2o_req_getenv(&conn->req, H2O_STRLIT("HTTP_X_AUTH_USER"), 1) = h2o_iovec_init(H2O_STRLIT("trusted"));
+    h2o_add_header_by_str(&conn->req.pool, &conn->req.headers, H2O_STRLIT("x-auth-user"), 0, NULL, H2O_STRLIT("attacker"));
+    h2o_add_header_by_str(&conn->req.pool, &conn->req.headers, H2O_STRLIT("x-other"), 0, NULL, H2O_STRLIT("1"));
+
+    /* the header that maps to the same name as the one set by setenv is omitted, others are sent */
+    build_request(&conn->req, &vecs, 0x1234, 65535, &config);
+    vec_index = 1;
+    ok(check_params(vecs.entries, &vec_index, 0x1234,
+                    H2O_STRLIT("\x0b\x00SCRIPT_NAME"                     /* */
+                               "\x09\x01PATH_INFO/"                      /* */
+                               "\x0c\x00QUERY_STRING"                    /* */
+                               "\x0b\x09REMOTE_ADDR127.0.0.1"            /* */
+                               "\x0b\x05REMOTE_PORT55555"                /* */
+                               "\x10\x07HTTP_X_AUTH_USERtrusted"         /* */
+                               "\x0e\x03REQUEST_METHODGET"               /* */
+                               "\x09\x09HTTP_HOSTlocalhost"              /* */
+                               "\x0b\x01REQUEST_URI/"                    /* */
+                               "\x0b\x09SERVER_ADDR127.0.0.1"            /* */
+                               "\x0b\x02SERVER_PORT80"                   /* */
+                               "\x0b\x07SERVER_NAMEdefault"              /* */
+                               "\x0f\x08SERVER_PROTOCOLHTTP/1.1"         /* */
+                               "\x0f\x10SERVER_SOFTWAREh2o/1.2.1-alpha1" /* */
+                               "\x0c\x01HTTP_X_OTHER1"                   /* */
+                               )));
+
+    h2o_loopback_destroy(conn);
+}
+
 void test_lib__handler__fastcgi_c()
 {
     h2o_globalconf_t globalconf;
@@ -179,6 +223,7 @@ void test_lib__handler__fastcgi_c()
     h2o_context_init(&ctx, test_loop, &globalconf);
 
     subtest("build-request", test_build_request);
+    subtest("setenv-displaces-header", test_setenv_displaces_header);
 
     h2o_context_dispose(&ctx);
     h2o_config_dispose(&globalconf);
