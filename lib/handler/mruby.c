@@ -740,6 +740,10 @@ static int iterate_headers_callback(h2o_mruby_shared_context_t *shared_ctx, h2o_
         const h2o_token_t *token = H2O_STRUCT_FROM_MEMBER(h2o_token_t, buf, header->name);
         n = h2o_mruby_token_env_key(shared_ctx, token);
     } else {
+        /* Skip headers containing `_`, as they map to the same key as those using `-` (e.g., `x-real_ip` and `x-real-ip`), and an
+         * intermediary that sets or removes the latter might forward the former as-is. */
+        if (memchr(header->name->base, '_', header->name->len) != NULL)
+            return 0;
         h2o_iovec_t vec = convert_header_name_to_env(pool, header->name->base, header->name->len);
         n = h2o_mruby_new_str(shared_ctx->mrb, vec.base, vec.len);
     }
