@@ -435,6 +435,45 @@ EOT
     is $body, "invaild URL,raised by read,body.read did not return string";
 };
 
+subtest 'retain headers of http/2 response' => sub {
+    my $upstream = spawn_h2o(<< 'EOT');
+hosts:
+  default:
+    paths:
+      /:
+        mruby.handler: |
+          proc {|env|
+            h = {"x-value" => env["QUERY_STRING"] * 64}
+            # evict x-value from the HPACK table of the client, so that the memory pool of the http_request becomes the sole owner
+            80.times {|i| h["x-fill-#{i}"] = "f" * 100 }
+            [200, h, ["hello"]]
+          }
+EOT
+    my $server = spawn_h2o(<< "EOT");
+num-threads: 1
+proxy.ssl.verify-peer: OFF
+proxy.http2.ratio: 100
+hosts:
+  default:
+    paths:
+      /:
+        mruby.handler: |
+          proc {|env|
+            if env["PATH_INFO"] == "/save"
+              \$saved_headers = http_request("https://127.0.0.1:$upstream->{tls_port}/?a").join[1]
+              [200, {}, ["saved"]]
+            else
+              # dispose the http_request that has been used to obtain the saved headers, then issue another request
+              GC.start
+              http_request("https://127.0.0.1:$upstream->{tls_port}/?b").join
+              [200, {}, [\$saved_headers["x-value"]]]
+            end
+          }
+EOT
+    is `curl --silent http://127.0.0.1:$server->{port}/save`, "saved";
+    is `curl --silent http://127.0.0.1:$server->{port}/load`, "a" x 64;
+};
+
 subtest 'keep-alive (h2o <=> upstream)' => sub {
     my ($upstream, $upstream_hostport) = create_upstream(keepalive => 1);
     my $spawner = sub {

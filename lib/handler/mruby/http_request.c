@@ -257,7 +257,7 @@ h2o_mruby_sender_t *h2o_mruby_http_sender_create(h2o_mruby_generator_t *generato
 }
 
 static void post_response(struct st_h2o_mruby_http_request_context_t *ctx, int status, const h2o_header_t *headers_sorted,
-                          size_t num_headers, int header_requires_dup)
+                          size_t num_headers)
 {
     mrb_state *mrb = ctx->ctx->shared->mrb;
     int gc_arena = mrb_gc_arena_save(mrb);
@@ -275,15 +275,9 @@ static void post_response(struct st_h2o_mruby_http_request_context_t *ctx, int s
         if (h2o_memis(headers_sorted[i].name->base, headers_sorted[i].name->len, H2O_STRLIT("content-length")) ||
             h2o_memis(headers_sorted[i].name->base, headers_sorted[i].name->len, H2O_STRLIT("transfer-encoding")))
             continue;
-        /* build and set the hash entry */
-        mrb_value k, v;
-        if (header_requires_dup) {
-            k = h2o_mruby_new_str(mrb, headers_sorted[i].name->base, headers_sorted[i].name->len);
-            v = h2o_mruby_new_str(mrb, headers_sorted[i].value.base, headers_sorted[i].value.len);
-        } else {
-            k = h2o_mruby_new_str_static(mrb, headers_sorted[i].name->base, headers_sorted[i].name->len);
-            v = h2o_mruby_new_str_static(mrb, headers_sorted[i].value.base, headers_sorted[i].value.len);
-        }
+        /* build and set the hash entry; the strings are copied, as the hash might outlive the memory pool of `ctx` */
+        mrb_value k = h2o_mruby_new_str(mrb, headers_sorted[i].name->base, headers_sorted[i].name->len);
+        mrb_value v = h2o_mruby_new_str(mrb, headers_sorted[i].value.base, headers_sorted[i].value.len);
         while (i + 1 < num_headers && h2o_memis(headers_sorted[i].name->base, headers_sorted[i].name->len,
                                                 headers_sorted[i + 1].name->base, headers_sorted[i + 1].name->len)) {
             ++i;
@@ -334,7 +328,7 @@ static void post_error(struct st_h2o_mruby_http_request_context_t *ctx, const ch
         {&H2O_TOKEN_CONTENT_TYPE->buf, NULL, h2o_iovec_init(H2O_STRLIT("text/plain; charset=utf-8"))},
     };
 
-    post_response(ctx, 500, headers_sorted, sizeof(headers_sorted) / sizeof(headers_sorted[0]), 1);
+    post_response(ctx, 500, headers_sorted, sizeof(headers_sorted) / sizeof(headers_sorted[0]));
 }
 
 static mrb_value build_chunk(struct st_h2o_mruby_http_request_context_t *ctx)
@@ -429,7 +423,7 @@ static h2o_httpclient_body_cb do_on_head(h2o_httpclient_t *client, const char *e
     }
 
     qsort(args->headers, args->num_headers, sizeof(args->headers[0]), headers_sort_cb);
-    post_response(ctx, args->status, args->headers, args->num_headers, args->header_requires_dup);
+    post_response(ctx, args->status, args->headers, args->num_headers);
 
     return on_body;
 }
