@@ -5,6 +5,7 @@ use File::Temp qw(tempdir);
 use Net::EmptyPort qw(check_port);
 use Test::More;
 use Test::Exception;
+use Time::HiRes qw(sleep);
 use Hash::MultiValue;
 use t::Util;
 
@@ -1037,6 +1038,33 @@ EOT
             is $body, "client1, client2\na; b\nfront1, front2", 'body';
         };
     }
+};
+
+subtest 'response shortcut, client gone before response starts' => sub {
+    plan skip_all => 'curl does not support HTTP/2'
+        unless curl_supports_http2();
+    my $server = spawn_h2o(<< 'EOT');
+hosts:
+  default:
+    paths:
+      /:
+      - mruby.handler: |
+          proc {|env|
+            H2O.next.request(env)
+          }
+      - mruby.handler: |
+          proc {|env|
+            sleep 1
+            [200, {}, ["hello"]]
+          }
+EOT
+    # the client closes the HTTP/2 connection while the subrequest is in flight
+    `curl --silent --http2-prior-knowledge --max-time 0.5 http://127.0.0.1:$server->{port}/`;
+    # wait for the subrequest to respond, then check that the server is alive
+    sleep 1.5;
+    my ($status, $headers, $body) = get('http', $server->{port}, 'curl', '/');
+    is $status, 200;
+    is $body, 'hello';
 };
 
 done_testing();
