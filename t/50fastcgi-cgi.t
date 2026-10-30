@@ -29,6 +29,15 @@ run_with_curl($server, sub {
     is $resp, "Hello world", "GET";
     $resp = `$curl --silent -F name=world $proto://127.0.0.1:$port/hello.cgi`;
     is $resp, "Hello world", "POST";
+    subtest "header-with-underscore" => sub {
+        my $fetch = sub {
+            my $opts = join " ", map { "-H '$_'" } @_;
+            join "", grep { /^HTTP_X_REAL_IP:/ } `$curl --silent $opts $proto://127.0.0.1:$port/printenv.cgi`;
+        };
+        is $fetch->("x-real-ip: 192.0.2.1", "x-real_ip: 127.0.0.1"), "HTTP_X_REAL_IP:192.0.2.1\n", "hyphen first";
+        is $fetch->("x-real_ip: 127.0.0.1", "x-real-ip: 192.0.2.1"), "HTTP_X_REAL_IP:192.0.2.1\n", "underscore first";
+        is $fetch->("x-real_ip: 127.0.0.1"), "", "underscore only";
+    };
 });
 
 done_testing();

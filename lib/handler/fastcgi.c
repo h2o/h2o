@@ -296,6 +296,9 @@ static void append_params(h2o_req_t *req, iovec_vector_t *vecs, h2o_fastcgi_conf
             } else if (h->name == &H2O_TOKEN_COOKIE->buf) {
                 /* accumulate the length of the cookie, together with the separator */
                 cookie_length += h->value.len + 1;
+            } else if (memchr(h->name->base, '_', h->name->len) != NULL) {
+                /* Skip headers containing `_`, as they map to the same name as those using `-` (e.g., `x-real_ip` and `x-real-ip`),
+                 * and an intermediary that sets or removes the latter might forward the former as-is. */
             } else {
                 if (h->name == &H2O_TOKEN_EARLY_DATA->buf)
                     found_early_data = 1;
