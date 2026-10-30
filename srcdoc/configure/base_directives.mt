@@ -241,6 +241,7 @@ Default is 4.
 <dd>
 minimum protocol version, should be one of: <code>SSLv2</code>, <code>SSLv3</code>, <code>TLSv1</code>, <code>TLSv1.1</code>, <code>TLSv1.2</code>, <code>TLSv1.3</code>.
 Default is <code>TLSv1</code>.
+As the protocol version is determined before the server name is known, the value cannot differ among the <code>ssl</code> attributes that bind to the same address; it may be omitted in all but the first of them.
 </dd>
 <dt id="min-version">min-version:</dt>
 <dd>
@@ -251,6 +252,7 @@ synonym of <code>minimum-version</code> (introduced in version 2.2)
 maximum protocol version.
 Introduced in version 2.2.
 Default is the maximum protocol version supported by the server.
+As the protocol version is determined before the server name is known, the value cannot differ among the <code>ssl</code> attributes that bind to the same address; it may be omitted in all but the first of them.
 </dd>
 <dt id="max-version">max-version:</dt>
 <dd>

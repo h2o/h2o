@@ -187,6 +187,12 @@ struct listener_ssl_identity_t {
 struct listener_ssl_config_t {
     H2O_VECTOR(h2o_iovec_t) hostnames;
     /**
+     * the `ssl` and `cc` (nullable) nodes from which this config was built; only valid while the configuration is being loaded
+     */
+    struct {
+        yoml_t *ssl, *cc;
+    } nodes;
+    /**
      * List of identities. First identity is the default and is used for handling ClientHello. Therefore it is guaranteed to contain
      * a non-null SSL_CTX even when TLS below 1.3 is disabled. Rest of the identities are stored in the order of preference and do
      * not have SSL_CTX.
@@ -208,6 +214,13 @@ struct listener_config_t {
     socklen_t addrlen;
     h2o_hostconf_t **hosts;
     H2O_VECTOR(struct listener_ssl_config_t *) ssl;
+    /**
+     * TLS versions accepted on this address, as determined by the first `ssl` node (see `listener_setup_ssl`)
+     */
+    struct {
+        long min_version_options;
+        unsigned tls13_disabled : 1;
+    } ssl_versions;
     struct {
         quicly_context_t *ctx;
         /**
@@ -1803,11 +1816,92 @@ static ptls_cipher_suite_t **parse_tls13_ciphers(h2o_configurator_command_t *cmd
     return ret.entries;
 }
 
-static int ssl_identity_is_equal(struct listener_ssl_config_t *conf, struct listener_ssl_parsed_identity_t *parsed,
-                                 size_t num_parsed)
+static int yoml_is_equal(yoml_t *x, yoml_t *y)
 {
-    struct listener_ssl_identity_t *identity = conf->identities;
+    if (x == y)
+        return 1;
+    if (x->type != y->type)
+        return 0;
 
+    switch (x->type) {
+    case YOML_TYPE_SCALAR:
+        return strcmp(x->data.scalar, y->data.scalar) == 0;
+    case YOML_TYPE_SEQUENCE:
+        if (x->data.sequence.size != y->data.sequence.size)
+            return 0;
+        for (size_t i = 0; i != x->data.sequence.size; ++i)
+            if (!yoml_is_equal(x->data.sequence.elements[i], y->data.sequence.elements[i]))
+                return 0;
+        return 1;
+    case YOML_TYPE_MAPPING:
+        /* The order of the keys is irrelevant. Keys of `x` are assumed to be unique (as is the case for mappings validated by
+         * `h2o_configurator_parse_mapping`); then, the sizes being equal guarantees that `y` has no other keys. */
+        if (x->data.mapping.size != y->data.mapping.size)
+            return 0;
+        for (size_t i = 0; i != x->data.mapping.size; ++i) {
+            size_t j;
+            for (j = 0; j != y->data.mapping.size; ++j)
+                if (yoml_is_equal(x->data.mapping.elements[i].key, y->data.mapping.elements[j].key))
+                    break;
+            if (j == y->data.mapping.size || !yoml_is_equal(x->data.mapping.elements[i].value, y->data.mapping.elements[j].value))
+                return 0;
+        }
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/**
+ * Returns if given key of the `ssl` mapping is a per-address attribute. Per-address attributes are taken from the first SSL config
+ * of the address and are checked for conflicts separately (see `listener_setup_ssl`); hence they do not affect sharing.
+ */
+static int ssl_key_is_per_address(yoml_t *key)
+{
+    static const char *const keys[] = {"min-version", "minimum-version", "max-version", "maximum-version"};
+
+    for (size_t i = 0; i != PTLS_ELEMENTSOF(keys); ++i)
+        if (strcasecmp(key->data.scalar, keys[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/**
+ * Returns if the SSL config built from given nodes and identities would behave the same as `conf`. Attributes not known to be per
+ * address are compared, so that a host is never added to an SSL config that ignores its attributes.
+ */
+static int ssl_config_is_equal(struct listener_ssl_config_t *conf, yoml_t *ssl_node, yoml_t *cc_node,
+                               struct listener_ssl_parsed_identity_t *parsed, size_t num_parsed)
+{
+    /* Compare the `ssl` mappings except for the per-address attributes, as the mappings contain all the attributes other than the
+     * identities (e.g., `client-ca-file`). The order of the keys is irrelevant. Both mappings have been validated by
+     * `h2o_configurator_parse_mapping`, therefore the keys are unique scalars. */
+    size_t num_compared = 0, num_keys = 0;
+    for (size_t i = 0; i != conf->nodes.ssl->data.mapping.size; ++i) {
+        yoml_mapping_element_t *x = conf->nodes.ssl->data.mapping.elements + i;
+        if (ssl_key_is_per_address(x->key))
+            continue;
+        size_t j;
+        for (j = 0; j != ssl_node->data.mapping.size; ++j)
+            if (yoml_is_equal(x->key, ssl_node->data.mapping.elements[j].key))
+                break;
+        if (j == ssl_node->data.mapping.size || !yoml_is_equal(x->value, ssl_node->data.mapping.elements[j].value))
+            return 0;
+        ++num_compared;
+    }
+    for (size_t j = 0; j != ssl_node->data.mapping.size; ++j)
+        if (!ssl_key_is_per_address(ssl_node->data.mapping.elements[j].key))
+            ++num_keys;
+    if (num_compared != num_keys)
+        return 0;
+
+    /* compare `cc`, as it is per SNI though specified outside of the `ssl` mapping */
+    if (conf->nodes.cc == NULL ? cc_node != NULL : cc_node == NULL || !yoml_is_equal(conf->nodes.cc, cc_node))
+        return 0;
+
+    /* compare the identities, as they can differ even when the nodes are equal; when ACME is used, the certificate and key files
+     * are determined by the hostname */
+    struct listener_ssl_identity_t *identity = conf->identities;
     do {
         if (identity->certificate_file == NULL)
             return 0;
@@ -2262,10 +2356,11 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
             return -1;
         }
     }
+    long min_version_options = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3; /* default is >= TLSv1 */
     if (min_version != NULL) {
 #define MAP(tok, op)                                                                                                               \
     if (strcasecmp((*min_version)->data.scalar, tok) == 0) {                                                                       \
-        ssl_options |= (op);                                                                                                       \
+        min_version_options = (op);                                                                                                \
         goto VersionFound;                                                                                                         \
     }
         MAP("sslv2", 0);
@@ -2281,16 +2376,31 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
 #undef MAP
         h2o_configurator_errprintf(cmd, *min_version, "unknown protocol version: %s", (*min_version)->data.scalar);
     VersionFound:;
-    } else {
-        /* default is >= TLSv1 */
-        ssl_options |= SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3;
     }
+    ssl_options |= min_version_options;
     if (max_version != NULL) {
         if (strcasecmp((*max_version)->data.scalar, "tlsv1.3") < 0) {
 #ifdef SSL_OP_NO_TLSv1_3
             ssl_options |= SSL_OP_NO_TLSv1_3;
 #endif
             use_picotls = 0;
+        }
+    }
+    /* The protocol version is determined before SNI is acted upon, using the SSL config of the first `ssl` node of the address.
+     * Therefore, subsequent `ssl` nodes of the address may either omit the versions or specify the same. */
+    if (listener->ssl.size == 0) {
+        listener->ssl_versions.min_version_options = min_version_options;
+        listener->ssl_versions.tls13_disabled = !use_picotls;
+    } else {
+        if (min_version != NULL && min_version_options != listener->ssl_versions.min_version_options) {
+            h2o_configurator_errprintf(cmd, *min_version,
+                                       "minimum version must be the same as that of the first `ssl` node for the address");
+            return -1;
+        }
+        if (max_version != NULL && !use_picotls != listener->ssl_versions.tls13_disabled) {
+            h2o_configurator_errprintf(cmd, *max_version,
+                                       "maximum version must be the same as that of the first `ssl` node for the address");
+            return -1;
         }
     }
 
@@ -2314,12 +2424,13 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
             ocsp_stapling = NULL;
     }
 
-    /* add the host to the existing SSL config, if the certificate file is already registered */
+    /* add the host to the existing SSL config, if the config is equal */
     if (ctx->hostconf != NULL) {
         for (size_t i = 0; i != listener->ssl.size; ++i) {
             struct listener_ssl_config_t *ssl_config = listener->ssl.entries[i];
             /* bail out if there's config mismatch */
-            if (!ssl_identity_is_equal(ssl_config, parsed_identities, num_parsed_identities))
+            if (!ssl_config_is_equal(ssl_config, *ssl_node, cc_node != NULL ? *cc_node : NULL, parsed_identities,
+                                     num_parsed_identities))
                 continue;
             /* matched! add host */
             listener_setup_ssl_add_host(ssl_config, ctx->hostconf->authority.hostport);
@@ -2424,6 +2535,8 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
     if (ctx->hostconf != NULL) {
         listener_setup_ssl_add_host(ssl_config, ctx->hostconf->authority.hostport);
     }
+    ssl_config->nodes.ssl = *ssl_node;
+    ssl_config->nodes.cc = cc_node != NULL ? *cc_node : NULL;
     ssl_config->http2_origin_frame = http2_origin_frame;
     ssl_config->identities = h2o_mem_alloc(sizeof(*ssl_config->identities) * (num_parsed_identities + 1));
 

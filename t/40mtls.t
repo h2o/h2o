@@ -40,6 +40,23 @@ subtest "tls1.3 with picotls-cli", sub {
     );
 };
 
+subtest "per-host client-ca-file with shared certificate" => sub {
+    # Two hosts on the same listener use the same certificate and key files, with only one host requiring client authentication.
+    # Both orders are tested.
+    plan skip_all => 'curl does not support TLS 1.3'
+        unless curl_support_tls13();
+    for my $protected_first (0, 1) {
+        subtest $protected_first ? "protected host first" : "public host first" => sub {
+            my $server = spawn_h2o_shared_cert($protected_first);
+            my $protected = 'alternate.localhost.examp1e.net';
+            like run_tls_client("--tlsv1.3 $good_client_key_cert", $protected), $TLS_RE_OK, "protected host, correct client cert";
+            unlike run_tls_client("--tlsv1.3", $protected), $TLS_RE_OK, "protected host, no client cert";
+            unlike run_tls_client("--tlsv1.3 $wrong_client_key_cert", $protected), $TLS_RE_OK, "protected host, wrong client cert";
+            like run_tls_client("--tlsv1.3", 'www.localhost.examp1e.net'), $TLS_RE_OK, "public host, no client cert";
+        };
+    }
+};
+
 done_testing;
 
 sub run_tests {
@@ -50,8 +67,9 @@ sub run_tests {
 }
 
 sub run_tls_client {
-    my $opts = shift;
-    my $resp = `curl $opts --cacert misc/test-ca/root/ca.crt --silent --show-error https://localhost.examp1e.net:$tls_port`;
+    my ($opts, $hostname) = @_;
+    $hostname //= 'localhost.examp1e.net';
+    my $resp = `curl $opts --cacert misc/test-ca/root/ca.crt --silent --show-error https://$hostname:$tls_port`;
     return $resp;
 }
 
@@ -72,6 +90,34 @@ listen:
     certificate-file: examples/h2o/server.crt
     client-ca-file: misc/test-ca/intermediate/ca.crt
 EOT
+}
+
+sub spawn_h2o_shared_cert {
+    my $protected_first = shift;
+    my $public = <<"EOT";
+  "www.localhost.examp1e.net:$tls_port":
+    listen:
+      port: $tls_port
+      ssl:
+        key-file: examples/h2o/wildcard.key
+        certificate-file: examples/h2o/wildcard.crt
+    paths:
+      "/":
+        file.dir: @{[DOC_ROOT]}
+EOT
+    my $protected = <<"EOT";
+  "alternate.localhost.examp1e.net:$tls_port":
+    listen:
+      port: $tls_port
+      ssl:
+        key-file: examples/h2o/wildcard.key
+        certificate-file: examples/h2o/wildcard.crt
+        client-ca-file: misc/test-ca/intermediate/ca.crt
+    paths:
+      "/":
+        file.dir: @{[DOC_ROOT]}
+EOT
+    spawn_h2o_raw("hosts:\n" . ($protected_first ? $protected . $public : $public . $protected), [ $tls_port ]);
 }
 
 sub curl_support_tls13 {
