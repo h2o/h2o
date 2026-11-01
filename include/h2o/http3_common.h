@@ -125,6 +125,11 @@ extern h2o_quic_conn_t h2o_quic_accept_conn_decryption_failed;
  * to an error. In this case connection counter decrements are already done.
  */
 extern h2o_http3_conn_t h2o_http3_accept_conn_closed;
+/**
+ * callback to be set to `ptls_openssl_verify_certificate_t::store_chain` of the picotls contexts used by QUIC, for retaining the
+ * certificate of the peer as `h2o_quic_conn_t::peer_certificate`
+ */
+extern ptls_openssl_store_chain_t h2o_quic_store_peer_certificate;
 
 /**
  * Accepts a new QUIC connection
@@ -273,6 +278,11 @@ struct st_h2o_quic_conn_t {
      * callbacks
      */
     const h2o_quic_conn_callbacks_t *callbacks;
+    /**
+     * verified certificate chain of the peer, or NULL if the peer has not been authenticated (see
+     * `h2o_quic_store_peer_certificate`)
+     */
+    STACK_OF(X509) * peer_certificate;
     /**
      * the "transport" timer. Applications must have separate timer.
      */

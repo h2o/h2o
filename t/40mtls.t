@@ -40,6 +40,24 @@ subtest "tls1.3 with picotls-cli", sub {
     );
 };
 
+subtest "per-host client-ca-file" => sub {
+    # The protected host uses a certificate different from that of the public host, therefore the TLS 1.2 handshake switches the
+    # SSL_CTX in the SNI callback. Both orders are tested, as the first host provides the SSL_CTX used until SNI is processed.
+    for my $protected_first (0, 1) {
+        subtest $protected_first ? "protected host first" : "public host first" => sub {
+            my $server = spawn_h2o_per_host_mtls($protected_first);
+            subtest "tls1.2" => sub {
+                run_per_host_tests('--tlsv1.2 --tls-max 1.2');
+            };
+            subtest "tls1.3" => sub {
+                plan skip_all => 'curl does not support TLS 1.3'
+                    unless curl_support_tls13();
+                run_per_host_tests('--tlsv1.3');
+            };
+        };
+    }
+};
+
 done_testing;
 
 sub run_tests {
@@ -49,9 +67,19 @@ sub run_tests {
     unlike run_tls_client("$opts $wrong_client_key_cert"), $TLS_RE_OK, "wrong client cert";
 }
 
-sub run_tls_client {
+sub run_per_host_tests {
     my $opts = shift;
-    my $resp = `curl $opts --cacert misc/test-ca/root/ca.crt --silent --show-error https://localhost.examp1e.net:$tls_port`;
+    my $protected = 'alternate.localhost.examp1e.net';
+    like run_tls_client("$opts $good_client_key_cert", $protected), $TLS_RE_OK, "protected host, correct client cert";
+    unlike run_tls_client($opts, $protected), $TLS_RE_OK, "protected host, no client cert";
+    unlike run_tls_client("$opts $wrong_client_key_cert", $protected), $TLS_RE_OK, "protected host, wrong client cert";
+    like run_tls_client($opts), $TLS_RE_OK, "public host, no client cert";
+}
+
+sub run_tls_client {
+    my ($opts, $hostname) = @_;
+    $hostname //= 'localhost.examp1e.net';
+    my $resp = `curl $opts --cacert misc/test-ca/root/ca.crt --silent --show-error https://$hostname:$tls_port`;
     return $resp;
 }
 
@@ -72,6 +100,34 @@ listen:
     certificate-file: examples/h2o/server.crt
     client-ca-file: misc/test-ca/intermediate/ca.crt
 EOT
+}
+
+sub spawn_h2o_per_host_mtls {
+    my $protected_first = shift;
+    my $public = <<"EOT";
+  "localhost.examp1e.net:$tls_port":
+    listen:
+      port: $tls_port
+      ssl:
+        key-file: examples/h2o/server.key
+        certificate-file: examples/h2o/server.crt
+    paths:
+      "/":
+        file.dir: @{[DOC_ROOT]}
+EOT
+    my $protected = <<"EOT";
+  "alternate.localhost.examp1e.net:$tls_port":
+    listen:
+      port: $tls_port
+      ssl:
+        key-file: examples/h2o/alternate.key
+        certificate-file: examples/h2o/alternate.crt
+        client-ca-file: misc/test-ca/intermediate/ca.crt
+    paths:
+      "/":
+        file.dir: @{[DOC_ROOT]}
+EOT
+    spawn_h2o_raw("hosts:\n" . ($protected_first ? $protected . $public : $public . $protected), [ $tls_port ]);
 }
 
 sub curl_support_tls13 {

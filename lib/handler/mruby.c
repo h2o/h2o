@@ -301,6 +301,32 @@ static mrb_value is_ech_proc(mrb_state *mrb, mrb_value self)
     }
 }
 
+static mrb_value get_client_cert_chain_proc(mrb_state *mrb, mrb_value self)
+{
+    h2o_mruby_generator_t *generator = h2o_mruby_get_generator(mrb, mrb_proc_cfunc_env_get(mrb, 0));
+    if (generator == NULL)
+        return mrb_nil_value();
+    STACK_OF(X509) *chain = generator->req->conn->callbacks->get_client_certificate != NULL
+                                ? generator->req->conn->callbacks->get_client_certificate(generator->req->conn)
+                                : NULL;
+    if (chain == NULL)
+        return mrb_nil_value();
+
+    /* build an array of DER-encoded certificates, starting with the end-entity certificate and ending with the trust anchor */
+    mrb_value ary = mrb_ary_new_capa(mrb, sk_X509_num(chain));
+    for (int i = 0; i != sk_X509_num(chain); ++i) {
+        X509 *cert = sk_X509_value(chain, i);
+        int len = i2d_X509(cert, NULL);
+        if (len < 0)
+            mrb_raise(mrb, E_RUNTIME_ERROR, "failed to encode certificate");
+        mrb_value der = mrb_str_new(mrb, NULL, len);
+        unsigned char *p = (unsigned char *)RSTRING_PTR(der);
+        i2d_X509(cert, &p);
+        mrb_ary_push(mrb, ary, der);
+    }
+    return ary;
+}
+
 static mrb_value build_constants(mrb_state *mrb, const char *server_name, size_t server_name_len)
 {
     mrb_value ary = mrb_ary_new_capa(mrb, H2O_MRUBY_NUM_CONSTANTS);
@@ -369,6 +395,7 @@ static mrb_value build_constants(mrb_state *mrb, const char *server_name, size_t
     SET_LITERAL(H2O_MRUBY_LIT_H2O_REMAINING_REPROCESSES, "h2o.remaining_reprocesses");
     SET_LITERAL(H2O_MRUBY_LIT_H2O_GET_RTT, "h2o.get_rtt");
     SET_LITERAL(H2O_MRUBY_LIT_H2O_IS_ECH, "h2o.is_ech");
+    SET_LITERAL(H2O_MRUBY_LIT_H2O_GET_CLIENT_CERT_CHAIN, "h2o.get_client_cert_chain");
     SET_STRING(H2O_MRUBY_LIT_SERVER_SOFTWARE_VALUE, h2o_mruby_new_str(mrb, server_name, server_name_len));
 
 #undef SET_LITERAL
@@ -823,6 +850,8 @@ static mrb_value build_env(h2o_mruby_generator_t *generator)
     }
     mrb_hash_set(mrb, env, mrb_ary_entry(shared->constants, H2O_MRUBY_LIT_H2O_IS_ECH),
                  mrb_obj_value(mrb_proc_new_cfunc_with_env(mrb, is_ech_proc, 1, &generator->refs.generator)));
+    mrb_hash_set(mrb, env, mrb_ary_entry(shared->constants, H2O_MRUBY_LIT_H2O_GET_CLIENT_CERT_CHAIN),
+                 mrb_obj_value(mrb_proc_new_cfunc_with_env(mrb, get_client_cert_chain_proc, 1, &generator->refs.generator)));
     {
         size_t i;
         for (i = 0; i != generator->req->env.size; i += 2) {

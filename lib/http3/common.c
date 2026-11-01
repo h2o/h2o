@@ -1236,8 +1236,26 @@ void h2o_quic_init_conn(h2o_quic_conn_t *conn, h2o_quic_ctx_t *ctx, const h2o_qu
     h2o_timer_init(&conn->_timeout, on_timeout);
 }
 
+static int on_store_peer_certificate(ptls_openssl_store_chain_t *self, ptls_t *tls, X509_STORE_CTX *ctx)
+{
+    h2o_quic_conn_t *conn = *quicly_get_data(*ptls_get_data_ptr(tls));
+
+    if (ctx == NULL)
+        return 0;
+    assert(conn->peer_certificate == NULL);
+    if ((conn->peer_certificate = X509_STORE_CTX_get1_chain(ctx)) == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    return 0;
+}
+
+ptls_openssl_store_chain_t h2o_quic_store_peer_certificate = {on_store_peer_certificate};
+
 void h2o_quic_dispose_conn(h2o_quic_conn_t *conn)
 {
+    if (conn->peer_certificate != NULL) {
+        sk_X509_pop_free(conn->peer_certificate, X509_free);
+        conn->peer_certificate = NULL;
+    }
     if (conn->quic != NULL) {
         khiter_t iter;
         /* unregister from maps */

@@ -635,6 +635,12 @@ static const char *get_ssl_server_name(h2o_conn_t *conn)
     return ptls_get_server_name(ptls);
 }
 
+static STACK_OF(X509) * get_client_certificate(h2o_conn_t *_conn)
+{
+    struct st_h2o_http3_server_conn_t *conn = (void *)_conn;
+    return conn->h3.super.peer_certificate;
+}
+
 static ptls_log_conn_state_t *log_state(h2o_conn_t *conn)
 {
     ptls_t *ptls = get_ptls(conn);
@@ -2342,6 +2348,7 @@ h2o_http3_conn_t *h2o_http3_server_accept(h2o_http3_server_ctx_t *ctx, quicly_ad
         .get_peername = get_peername,
         .get_ptls = get_ptls,
         .get_ssl_server_name = get_ssl_server_name,
+        .get_client_certificate = get_client_certificate,
         .log_state = log_state,
         .get_req_id = get_req_id,
         .close_idle_connection = close_idle_connection,

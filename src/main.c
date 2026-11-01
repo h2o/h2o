@@ -1222,6 +1222,9 @@ static int on_sni_callback(SSL *ssl, int *ad, void *arg)
         struct listener_ssl_config_t *resolved = resolve_sni(listener, server_name, server_name_len);
         if (resolved->identities[0].ossl != SSL_get_SSL_CTX(ssl)) {
             SSL_set_SSL_CTX(ssl, resolved->identities[0].ossl);
+            /* SSL_set_SSL_CTX does not update the verify mode that SSL_new copied from the default context; apply that of the
+             * selected context so that client certificates are requested (or not) as configured for the selected host */
+            SSL_set_verify(ssl, SSL_CTX_get_verify_mode(resolved->identities[0].ossl), NULL);
             set_tcp_congestion_controller(sock, resolved->cc.tcp);
         }
         recalc_log_state(sock, 0);
@@ -1658,6 +1661,8 @@ static const char *listener_setup_ssl_picotls(struct listener_config_t *listener
             free(pctx);
             return "failed to setup client certificate verification environment";
         }
+        pctx->vc.store_chain =
+            listener->quic.ctx != NULL ? &h2o_quic_store_peer_certificate : &h2o_socket_store_peer_certificate_ptls;
         pctx->ctx.verify_certificate = &pctx->vc.super;
     }
 
@@ -1872,7 +1877,11 @@ static int load_ssl_identity(h2o_configurator_command_t *cmd, SSL_CTX *ssl_ctx, 
 
     /* set up client certificate verification if client_ca_file is configured */
     if (client_ca_file != NULL) {
+        /* Request a client certificate and fail the handshake unless it is provided and verified. Verification is performed by
+         * `h2o_socket_verify_peer_certificate_ossl` in place of the default (i.e., `X509_verify_cert`), so that the verified chain
+         * can be retained. */
         SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+        SSL_CTX_set_cert_verify_callback(ssl_ctx, h2o_socket_verify_peer_certificate_ossl, NULL);
         if (SSL_CTX_load_verify_locations(ssl_ctx, (*client_ca_file)->data.scalar, NULL) != 1) {
             h2o_configurator_errprintf(cmd, *client_ca_file, "failed to load client CA file:%s\n", (*client_ca_file)->data.scalar);
             ERR_print_errors_cb(on_openssl_print_errors, stderr);

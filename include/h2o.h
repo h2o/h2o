@@ -963,6 +963,12 @@ typedef struct st_h2o_conn_callbacks_t {
      */
     const char *(*get_ssl_server_name)(h2o_conn_t *conn);
     /**
+     * optional (i.e. may be NULL) callback that returns the verified certificate chain of the client without incrementing the
+     * reference counts, starting with the end-entity certificate and ending with the trust anchor, or NULL if the client has not
+     * been authenticated
+     */
+    STACK_OF(X509) * (*get_client_certificate)(h2o_conn_t *conn);
+    /**
      * returns trace state (see ptls_log for how it is being used)
      */
     ptls_log_conn_state_t *(*log_state)(h2o_conn_t *conn);
