@@ -33,12 +33,18 @@ hosts:
   default:
     paths:
       /:
-        mruby.handler: |
+        mruby.handler: &handler |
           Proc.new do |env|
             chain = env["h2o.get_client_cert_chain"].call
             body = chain.nil? ? "nil" : chain.map {|c| Digest::SHA256.new.update(c).hexdigest }.join(" ")
             [200, {}, [body]]
           end
+      /next:
+        - mruby.handler: |
+            Proc.new do |env|
+              H2O.next.call(env)
+            end
+        - mruby.handler: *handler
 listen:
   - &mtls
     port: $mtls_port
@@ -62,6 +68,7 @@ EOT
                 }
                 my $port = $name eq 'http/3' ? $quic_port : $mtls_port;
                 is fetch("$opt $client_key_cert", $port), "$leaf_sha256 $anchor_sha256", "client authenticated";
+                is fetch("$opt $client_key_cert", $port, "/next/"), "nil", "not available to subrequests";
                 is fetch($opt, $tls_port), "nil", "no client authentication"
                     unless $name eq 'http/3';
                 # TLS 1.2 connections are switched from OpenSSL to picotls after the handshake, when TLS 1.3 is enabled
@@ -75,8 +82,9 @@ EOT
 done_testing;
 
 sub fetch {
-    my ($opts, $port) = @_;
-    return `curl $opts --cacert misc/test-ca/root/ca.crt --silent --show-error https://localhost.examp1e.net:$port/`;
+    my ($opts, $port, $path) = @_;
+    $path //= "/";
+    return `curl $opts --cacert misc/test-ca/root/ca.crt --silent --show-error https://localhost.examp1e.net:$port$path`;
 }
 
 sub cert_sha256 {
