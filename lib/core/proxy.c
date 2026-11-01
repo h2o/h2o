@@ -140,6 +140,57 @@ static h2o_iovec_t build_content_length(h2o_mem_pool_t *pool, size_t cl)
     return cl_buf;
 }
 
+/**
+ * appends the DER encoding of the certificate as a Structured Fields byte sequence (i.e., base64 delimited by colons)
+ */
+static void append_cert_as_sf_binary(h2o_mem_pool_t *pool, h2o_buffer_t **buf, X509 *cert)
+{
+    int der_len = i2d_X509(cert, NULL);
+    if (der_len <= 0)
+        h2o_fatal("failed to encode certificate");
+    unsigned char *der = h2o_mem_alloc_pool(pool, unsigned char, der_len), *p = der;
+    i2d_X509(cert, &p);
+
+    char *dst = h2o_buffer_reserve(buf, sizeof(", ::") - 1 + h2o_base64_encode_capacity(der_len)).base, *dst_start = dst;
+    if ((*buf)->size != 0) {
+        *dst++ = ',';
+        *dst++ = ' ';
+    }
+    *dst++ = ':';
+    dst += h2o_base64_encode(dst, der, der_len, 0);
+    *dst++ = ':';
+    (*buf)->size += dst - dst_start;
+}
+
+/**
+ * adds the header, the value of which is the list of the certificates in the range of the chain
+ */
+static void add_cert_list_header(h2o_mem_pool_t *pool, h2o_headers_t *headers, const h2o_token_t *token, STACK_OF(X509) * chain,
+                                 int start, int end)
+{
+    h2o_buffer_t *buf;
+    h2o_buffer_init(&buf, &h2o_socket_buffer_prototype);
+    for (int i = start; i < end; ++i)
+        append_cert_as_sf_binary(pool, &buf, sk_X509_value(chain, i));
+    h2o_add_header(pool, headers, token, NULL, buf->bytes, buf->size);
+    h2o_buffer_link_to_pool(buf, pool);
+}
+
+/**
+ * adds the Client-Cert (and Client-Cert-Chain) headers (RFC 9440) if the client has been authenticated
+ */
+static void add_client_cert_headers(h2o_req_t *req, h2o_headers_t *headers, int with_chain)
+{
+    STACK_OF(X509) *chain =
+        req->conn->callbacks->get_client_certificate != NULL ? req->conn->callbacks->get_client_certificate(req->conn) : NULL;
+    if (chain == NULL || sk_X509_num(chain) == 0)
+        return;
+
+    add_cert_list_header(&req->pool, headers, H2O_TOKEN_CLIENT_CERT, chain, 0, 1);
+    if (with_chain && sk_X509_num(chain) > 1)
+        add_cert_list_header(&req->pool, headers, H2O_TOKEN_CLIENT_CERT_CHAIN, chain, 1, sk_X509_num(chain));
+}
+
 static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h2o_headers_t *headers,
                           h2o_httpclient_properties_t *props, int keepalive, const char *upgrade_to, int use_proxy_protocol,
                           int *reprocess_if_too_early, h2o_url_t *origin)
@@ -152,6 +203,8 @@ static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h
     int preserve_x_forwarded_proto = req->conn->ctx->globalconf->proxy.preserve_x_forwarded_proto;
     int emit_x_forwarded_headers = req->conn->ctx->globalconf->proxy.emit_x_forwarded_headers;
     int emit_via_header = req->conn->ctx->globalconf->proxy.emit_via_header;
+    h2o_proxy_client_cert_headers_mode_t client_cert_headers =
+        req->overrides != NULL ? req->overrides->proxy_client_cert_headers : H2O_PROXY_CLIENT_CERT_HEADERS_EMIT;
 
     /* for x-f-f */
     if ((sslen = req->conn->callbacks->get_peername(req->conn, (void *)&ss)) != 0)
@@ -233,6 +286,10 @@ static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h
                 } else if (token == H2O_TOKEN_EARLY_DATA) {
                     found_early_data = 1;
                     goto AddHeader;
+                } else if (token == H2O_TOKEN_CLIENT_CERT || token == H2O_TOKEN_CLIENT_CERT_CHAIN) {
+                    if (client_cert_headers != H2O_PROXY_CLIENT_CERT_HEADERS_PRESERVE)
+                        continue;
+                    goto AddHeader;
                 }
             }
             if (!preserve_x_forwarded_proto && h2o_lcstris(h->name->base, h->name->len, H2O_STRLIT("x-forwarded-proto")))
@@ -271,6 +328,9 @@ static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h
         if (xff_buf.len != 0)
             h2o_add_header(&req->pool, headers, H2O_TOKEN_X_FORWARDED_FOR, NULL, xff_buf.base, xff_buf.len);
     }
+    if (client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_EMIT ||
+        client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_EMIT_WITH_CHAIN)
+        add_client_cert_headers(req, headers, client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_EMIT_WITH_CHAIN);
     if (emit_via_header) {
         h2o_iovec_t added;
         added.base = h2o_mem_alloc_pool(&req->pool, char, sizeof("1.1 ") - 1 + req->input.authority.len);

@@ -345,6 +345,19 @@ typedef enum h2o_proxy_zerocopy_mode {
     H2O_PROXY_ZEROCOPY_ALWAYS
 } h2o_proxy_zerocopy_mode_t;
 
+/**
+ * How the proxy handles the Client-Cert and Client-Cert-Chain request header fields (RFC 9440). Except for `PRESERVE`, the header
+ * fields sent by the client are removed; then, for `EMIT` and `EMIT_WITH_CHAIN`, the header fields are set to the client certificate
+ * (and the chain) verified by h2o, if any. `PRESERVE` is to be used when the header fields are set by a TLS-terminating proxy in front
+ * of h2o.
+ */
+typedef enum h2o_proxy_client_cert_headers_mode {
+    H2O_PROXY_CLIENT_CERT_HEADERS_EMIT,
+    H2O_PROXY_CLIENT_CERT_HEADERS_EMIT_WITH_CHAIN,
+    H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
+    H2O_PROXY_CLIENT_CERT_HEADERS_PRESERVE
+} h2o_proxy_client_cert_headers_mode_t;
+
 typedef enum h2o_proxy_expect_mode {
     /**
      * Proxy doesn't handle anything related to Expect header or 100 continue responses.
@@ -1163,6 +1176,10 @@ typedef struct st_h2o_req_overrides_t {
      * whether the proxied request sends expect: 100-continue and wait 100 response before sending request body
      */
     h2o_proxy_expect_mode_t proxy_expect_mode;
+    /**
+     * how the Client-Cert and Client-Cert-Chain headers are handled
+     */
+    h2o_proxy_client_cert_headers_mode_t proxy_client_cert_headers;
     /**
      * whether if the PROXY header should be sent
      */
@@ -2318,6 +2335,7 @@ typedef struct st_h2o_proxy_config_vars_t {
         uint64_t connection_attempt_delay;
     } happy_eyeballs;
     h2o_proxy_expect_mode_t expect_mode;
+    h2o_proxy_client_cert_headers_mode_t client_cert_headers;
     unsigned preserve_host : 1;
     unsigned use_proxy_protocol : 1;
     unsigned tunnel_enabled : 1;
