@@ -107,6 +107,9 @@ Following sections describe the configuration directives defined for the module.
 <li><a href="configure/proxy_directives.html#proxy.emit-missing-date-header">
 <code>proxy.emit-missing-date-header</code>
 </a></li>
+<li><a href="configure/proxy_directives.html#proxy.client-cert-headers">
+<code>proxy.client-cert-headers</code>
+</a></li>
 <li><a href="configure/proxy_directives.html#proxy.expect">
 <code>proxy.expect</code>
 </a></li>
@@ -464,6 +467,38 @@ A boolean flag (<code>ON</code> or <code>OFF</code>) indicating if H2O should ad
 <dd><code><pre>proxy.emit-missing-date-header: ON</pre></code>
 </dl>
 
+
+<div id="proxy.client-cert-headers" class="directive-head">
+<h3><a href="configure/proxy_directives.html#proxy.client-cert-headers"><code>"proxy.client-cert-headers"</code></a></h3>
+</div>
+
+<dl class="directive-desc">
+<dt>Description:</dt>
+<dd>
+<p>
+Specifies how the <code>client-cert</code> and <code>client-cert-chain</code> request headers (<a href="https://www.rfc-editor.org/rfc/rfc9440">RFC 9440</a>) are handled.
+</p>
+
+<p>
+The value is one of the following:
+</p>
+<dl>
+<dt><code>EMIT</code></dt>
+<dd>the headers sent by the client are removed, and the <code>client-cert</code> header is set to the client certificate if the client has been authenticated (see <a href="configure/base_directives.html#client-ca-file"><code>client-ca-file</code></a>)</dd>
+<dt><code>EMIT-WITH-CHAIN</code></dt>
+<dd>same as <code>EMIT</code>, except that the <code>client-cert-chain</code> header is also set to the rest of the verified certificate chain, ending with the trust anchor</dd>
+<dt><code>DROP</code></dt>
+<dd>the headers sent by the client are removed</dd>
+<dt><code>PRESERVE</code></dt>
+<dd>the headers sent by the client are forwarded as they are; this mode should be used only when H2O receives requests solely from TLS-terminating proxies that it trusts, and those proxies set the headers</dd>
+</dl>
+
+</dd>
+<dt><a href="configure/syntax_and_structure.html#config_levels">Level</a>:</dt>
+<dd>global, host, path, extension</dd>
+<dt>Default:</dt>
+<dd><code><pre>proxy.client-cert-headers: EMIT</pre></code>
+</dl>
 
 <div id="proxy.expect" class="directive-head">
 <div class="directive-since">since v2.3</div>

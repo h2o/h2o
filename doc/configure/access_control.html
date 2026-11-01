@@ -79,6 +79,7 @@ Below example uses this Access Control feature to write various access control.
         deny { user_agent.match(/curl/i) &amp;&amp; ! addr.start_with?(&quot;192.168.&quot;) }
         respond(503, {}, [&quot;Service Unavailable&quot;]) { addr == malicious_ip }
         redirect(&quot;https://example.com/&quot;, 301) { path =~ /moved/ }
+        deny { path.start_with?(&quot;/internal&quot;) &amp;&amp; client_cert_ca != internal_ca }
         use Htpasswd.new(&quot;/path/to/.htpasswd&quot;, &quot;realm&quot;) { path.start_with?(&quot;/admin&quot;) }
       }
     file.dir: /path/to/doc_root
@@ -100,6 +101,9 @@ In the example, the handler you get by calling <code>acl</code> method will do t
   </li>
   <li>
     otherwise, if the request path matches with the pattern <code>/moved/i</code>, this handler immediately redirects the client to <code>"https://example.com"</code> with <code>301</code> status code
+  </li>
+  <li>
+    otherwise, if the request path starts with <code>/internal</code> and the client certificate was not verified using the CA certificate <code>internal_ca</code> (in DER encoding), this handler immediately returns <code>403 Forbidden</code> response
   </li>
   <li>
     otherwise, if the request path starts with <code>/admin</code>, apply Basic Authentication to the request (for details of Basic Authentication, see <a href="configure/basic_auth.html">here</a>).
@@ -260,8 +264,47 @@ Matching methods can only be used in a condition block of the ACL methods.
 <dd>
 <dl class="mruby-method-parameters">
   <dt>forwarded</dt>
-  <dd>If true, returns the value of X-Forwarded-For header if it exists. Default value: true</dd>
+  <dd>If true, returns the value of X-Forwarded-For header if it exists. As the header can be set by clients, it should be set to true only when H2O receives requests solely from proxies that it trusts, and those proxies overwrite (rather than append to) the header. Default value: false</dd>
 </dl>
+</dd>
+</dl>
+
+<div id="client_cert" class="mruby-method-head">
+<h3><a href="configure/access_control.html#client_cert"><code>"client_cert"</code></a></h3>
+</div>
+
+<dl class="mruby-method-desc">
+<dt>Description:</dt>
+<dd>
+<p>
+ Returns the DER encoding of the client certificate verified by H2O, or an empty string if the client has not been authenticated. 
+</p>
+
+<pre><code>client_cert(forwarded)</code></pre>
+
+</dd>
+<dt>Parameters:</dt>
+<dd>
+<dl class="mruby-method-parameters">
+  <dt>forwarded</dt>
+  <dd>If true, returns the value of the Client-Cert header (RFC 9440) if it exists. As the header can be set by clients, it should be set to true only when H2O receives requests solely from TLS-terminating proxies that it trusts, and those proxies overwrite the header. Default value: false</dd>
+</dl>
+</dd>
+</dl>
+
+<div id="client_cert_ca" class="mruby-method-head">
+<h3><a href="configure/access_control.html#client_cert_ca"><code>"client_cert_ca"</code></a></h3>
+</div>
+
+<dl class="mruby-method-desc">
+<dt>Description:</dt>
+<dd>
+<p>
+ Returns the DER encoding of the trust anchor (i.e., one of the certificates contained in the <a href="configure/base_directives.html#client-ca-file"><code>client-ca-file</code></a>) that was used for verifying the client certificate, or an empty string if the client has not been authenticated. 
+</p>
+
+<pre><code>client_cert_ca()</code></pre>
+
 </dd>
 </dl>
 
