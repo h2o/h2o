@@ -5663,20 +5663,33 @@ int main(int argc, char **argv)
     /* launch threads that fetch OCSP responses for stapling */
     h2o_sem_set_capacity(&conf.ocsp_updater.semaphore, conf.ocsp_updater.capacity);
 
-    { /* initialize SSL_CTXs for session resumption and ticket-based resumption (also starts memcached client threads for the
-         purpose) */
-        size_t i, j;
-        int has_quic = 0;
-        H2O_VECTOR(SSL_CTX *) ssl_contexts = {NULL};
-        for (i = 0; i != conf.num_listeners; ++i) {
-            for (j = 0; j != conf.listeners[i]->ssl.size; ++j) {
-                h2o_vector_reserve(NULL, &ssl_contexts, ssl_contexts.size + 1);
-                ssl_contexts.entries[ssl_contexts.size++] = conf.listeners[i]->ssl.entries[j]->identities[0].ossl;
+    { /* Initialize SSL_CTXs for session resumption and ticket-based resumption, or disable OpenSSL resumption of listeners that
+       * have at least one host with client authentication enabled, as the client's certificate chain cannot be obtained when
+       * resuming. For TLS/1.3 and QUIC, when client authentication is needed, picotls automatically disables resumption on a
+       * per-host basis. Also start memcached client threads for accessing resumption information stored externally. */
+        int has_tls = 0, has_quic = 0;
+        H2O_VECTOR(SSL_CTX *) ossl_resume_contexts = {NULL};
+        for (size_t i = 0; i != conf.num_listeners; ++i) {
+            int has_client_auth = 0;
+            for (size_t j = 0; j != conf.listeners[i]->ssl.size; ++j) {
+                has_tls = 1;
+                if ((SSL_CTX_get_verify_mode(conf.listeners[i]->ssl.entries[j]->identities[0].ossl) & SSL_VERIFY_PEER) != 0)
+                    has_client_auth = 1;
+            }
+            for (size_t j = 0; j != conf.listeners[i]->ssl.size; ++j) {
+                SSL_CTX *ctx = conf.listeners[i]->ssl.entries[j]->identities[0].ossl;
+                if (has_client_auth) {
+                    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+                    SSL_CTX_set_options(ctx, SSL_CTX_get_options(ctx) | SSL_OP_NO_TICKET);
+                } else {
+                    h2o_vector_reserve(NULL, &ossl_resume_contexts, ossl_resume_contexts.size + 1);
+                    ossl_resume_contexts.entries[ossl_resume_contexts.size++] = ctx;
+                }
             }
             if (conf.listeners[i]->quic.ctx != NULL)
                 has_quic = 1;
             conf.listeners[i]->quic.thread_fds = h2o_mem_alloc(conf.quic.num_threads * sizeof(*conf.listeners[i]->quic.thread_fds));
-            for (j = 0; j != conf.quic.num_threads; ++j)
+            for (size_t j = 0; j != conf.quic.num_threads; ++j)
                 conf.listeners[i]->quic.thread_fds[j] = -1;
         }
         struct st_h2o_quic_resumption_args_t quic_args_buf = {}, *quic_args = NULL;
@@ -5686,10 +5699,11 @@ int main(int argc, char **argv)
             quic_args->is_clustered = conf.quic.node_id != 0;
             sync_barrier = &conf.startup_sync_barrier_post;
         }
-        ssl_setup_session_resumption(ssl_contexts.entries, ssl_contexts.size, quic_args, sync_barrier);
-        free(ssl_contexts.entries);
-        for (i = 0; i != conf.num_listeners; ++i) {
-            for (j = 0; j != conf.listeners[i]->ssl.size; ++j) {
+        if (has_tls)
+            ssl_setup_session_resumption(ossl_resume_contexts.entries, ossl_resume_contexts.size, quic_args, sync_barrier);
+        free(ossl_resume_contexts.entries);
+        for (size_t i = 0; i != conf.num_listeners; ++i) {
+            for (size_t j = 0; j != conf.listeners[i]->ssl.size; ++j) {
                 ptls_context_t *ptls = conf.listeners[i]->ssl.entries[j]->identities[0].ptls.ctx;
                 if (ptls != NULL)
                     ssl_setup_session_resumption_ptls(ptls, conf.listeners[i]->quic.ctx, &conf.listeners[i]->quic.qpack);
