@@ -1372,14 +1372,22 @@ int h2o_socket_compare_address(struct sockaddr *x, struct sockaddr *y, int check
     return 0;
 }
 
-size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, char *buf)
+size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, int with_zone_id, char *buf)
 {
+    struct sockaddr_in6 sin6;
+
     if (sa->sa_family == AF_INET) {
         /* fast path for IPv4 addresses */
         struct sockaddr_in *sin = (void *)sa;
         uint32_t addr;
         addr = htonl(sin->sin_addr.s_addr);
         return sprintf(buf, "%d.%d.%d.%d", addr >> 24, (addr >> 16) & 255, (addr >> 8) & 255, addr & 255);
+    }
+
+    if (sa->sa_family == AF_INET6 && !with_zone_id) {
+        sin6 = *(const struct sockaddr_in6 *)sa;
+        sin6.sin6_scope_id = 0;
+        sa = (void *)&sin6;
     }
 
     if (getnameinfo(sa, salen, buf, NI_MAXHOST, NULL, 0, NI_NUMERICHOST) != 0)

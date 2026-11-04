@@ -427,9 +427,10 @@ int h2o_socket_ssl_new_session_cb(SSL *s, SSL_SESSION *sess);
  */
 int h2o_socket_compare_address(struct sockaddr *x, struct sockaddr *y, int check_port);
 /**
- * getnameinfo (buf should be NI_MAXHOST in length), returns SIZE_MAX if failed
+ * getnameinfo (buf should be NI_MAXHOST in length), returns SIZE_MAX if failed; if `with_zone_id` is false, the zone ID of IPv6
+ * addresses (e.g., `%eth0`) is omitted
  */
-size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, char *buf);
+size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, int with_zone_id, char *buf);
 /**
  * returns the port number, or -1 if failed
  */

@@ -194,7 +194,7 @@ static void record_error(struct st_connect_handler_t *handler, h2o_req_t *req, c
     char dest_addr_strbuf[NI_MAXHOST];
     h2o_iovec_t dest_addr_str = h2o_iovec_init(NULL, 0);
     if (addr != NULL) {
-        size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, dest_addr_strbuf);
+        size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, 1, dest_addr_strbuf);
         if (len != SIZE_MAX) {
             dest_addr_str = h2o_iovec_init(dest_addr_strbuf, len);
         }
@@ -215,7 +215,7 @@ static void record_connect_success(struct st_connect_generator_t *self)
     H2O_PROBE_REQUEST(CONNECT_SUCCESS, self->src_req, addr->sa);
 
     char dest_addr_strbuf[NI_MAXHOST];
-    size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, dest_addr_strbuf);
+    size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, 1, dest_addr_strbuf);
     if (len != SIZE_MAX) {
         add_proxy_status_header(self->handler, self->src_req, NULL, NULL, NULL, h2o_iovec_init(dest_addr_strbuf, len));
     }

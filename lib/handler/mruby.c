@@ -640,7 +640,7 @@ static void stringify_address(h2o_conn_t *conn, socklen_t (*cb)(h2o_conn_t *conn
 
     if ((sslen = cb(conn, (void *)&ss)) == 0)
         return;
-    size_t l = h2o_socket_getnumerichost((void *)&ss, sslen, buf);
+    size_t l = h2o_socket_getnumerichost((void *)&ss, sslen, 1, buf);
     if (l != SIZE_MAX)
         *host = h2o_mruby_new_str(mrb, buf, l);
     int32_t p = h2o_socket_getport((void *)&ss);

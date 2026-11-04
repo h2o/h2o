@@ -188,7 +188,7 @@ static void append_address_info(h2o_req_t *req, iovec_vector_t *vecs, const char
     if ((sslen = cb(req->conn, (void *)&ss)) == 0)
         return;
 
-    size_t l = h2o_socket_getnumerichost((void *)&ss, sslen, buf);
+    size_t l = h2o_socket_getnumerichost((void *)&ss, sslen, 1, buf);
     if (l != SIZE_MAX)
         append_pair(&req->pool, vecs, addrlabel, addrlabel_len, buf, l);
     int32_t port = h2o_socket_getport((void *)&ss);
