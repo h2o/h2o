@@ -527,17 +527,19 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
     if ((ret = h2o_http2_decode_data_payload(&payload, frame, err_desc)) != 0)
         return ret;
 
-    /* save the input in the request body buffer, or send error (and close the stream) */
-    if ((stream = get_stream(conn, frame->stream_id)) == NULL) {
-        if (frame->stream_id <= conn->max_open_stream_id) {
-            h2o_http2_window_consume_window(&conn->input.window, payload.length);
-            enqueue_window_update(conn, 0, &conn->input.window, H2O_HTTP2_SETTINGS_CLIENT_CONNECTION_WINDOW_SIZE);
-            return 0;
-        } else {
-            *err_desc = "invalid DATA frame";
-            return H2O_HTTP2_ERROR_PROTOCOL;
-        }
+    if ((stream = get_stream(conn, frame->stream_id)) == NULL && frame->stream_id > conn->max_open_stream_id) {
+        *err_desc = "invalid DATA frame";
+        return H2O_HTTP2_ERROR_PROTOCOL;
     }
+
+    /* The entire frame payload including padding counts against the connection-level window, regardless of how the frame is
+     * processed (RFC 9113 Section 6.9.1). */
+    h2o_http2_window_consume_window(&conn->input.window, frame->length);
+    enqueue_window_update(conn, 0, &conn->input.window, H2O_HTTP2_SETTINGS_CLIENT_CONNECTION_WINDOW_SIZE);
+
+    /* save the input in the request body buffer, or send error (and close the stream) */
+    if (stream == NULL)
+        return 0;
 
     if (stream->state.res != STREAM_STATE_BODY) {
         stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
@@ -577,31 +579,30 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
      *  a content-length header field does not equal the sum of the DATA frame
      *  payload lengths that form the body.
      */
+    const char *errstr = NULL;
+    size_t body_len = payload.length;
     if (stream->input.remaining_content_length != SIZE_MAX) {
-        if (payload.length > stream->input.remaining_content_length) {
-            stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
-            call_callback_with_error(stream, h2o_httpclient_error_protocol_violation);
-            close_stream(stream);
-            return 0;
+        if (body_len > stream->input.remaining_content_length) {
+            /* forward the bytes up to content-length, then report the error */
+            body_len = stream->input.remaining_content_length;
+            errstr = h2o_httpclient_error_protocol_violation;
         }
-        stream->input.remaining_content_length -= payload.length;
+        stream->input.remaining_content_length -= body_len;
     }
 
     size_t max_size = get_max_buffer_size(stream->super.ctx);
-    if (stream->input.body->size + payload.length > max_size) {
+    if (stream->input.body->size + body_len > max_size) {
         call_callback_with_error(stream, h2o_httpclient_error_flow_control);
         stream_send_error(stream->conn, stream->stream_id, H2O_HTTP2_ERROR_FLOW_CONTROL);
         close_stream(stream);
         return 0;
     }
 
-    h2o_buffer_append(&stream->input.body, (void *)payload.data, payload.length);
+    h2o_buffer_append(&stream->input.body, (void *)payload.data, body_len);
 
-    h2o_http2_window_consume_window(&conn->input.window, payload.length);
-    h2o_http2_window_consume_window(&stream->input.window, payload.length);
+    h2o_http2_window_consume_window(&stream->input.window, frame->length);
 
-    const char *errstr = NULL;
-    if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0)
+    if (errstr == NULL && (frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0)
         errstr = body_is_shorter_than_content_length(stream) ? h2o_httpclient_error_protocol_violation
                                                              : h2o_httpclient_error_is_eos;
     if (stream->super._cb.on_body(&stream->super, errstr, NULL, 0) != 0) {
@@ -616,8 +617,6 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
         stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
         close_stream(stream);
     } else {
-        /* update connection-level window */
-        enqueue_window_update(stream->conn, 0, &stream->conn->input.window, H2O_HTTP2_SETTINGS_CLIENT_CONNECTION_WINDOW_SIZE);
         /* update stream-level window */
         do_update_window(&stream->super);
     }

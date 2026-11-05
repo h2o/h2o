@@ -348,16 +348,13 @@ static void do_send(struct rp_generator_t *self)
     if (self->last_content_before_send != NULL && vecs[0].len == self->sending.buf->size &&
         self->last_content_before_send->size == 0) {
         veccnt = vecs[0].len != 0 ? 1 : 0;
-        ststate = H2O_SEND_STATE_FINAL;
+        ststate = self->had_body_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL;
     } else {
         if (vecs[0].len == 0)
             return;
         veccnt = 1;
         ststate = H2O_SEND_STATE_IN_PROGRESS;
     }
-
-    if (self->had_body_error)
-        ststate = H2O_SEND_STATE_ERROR;
 
     /* Even when the piped sender is used, body bytes that were read together with the HTTP response headers are sent using the
      * buffer. As the amount of bytes available in the piped sender is calculated as `body_bytes_read - pipe_sender.bytes_sent`,
@@ -386,7 +383,7 @@ static void do_send_from_pipe(struct rp_generator_t *self)
 
     size_t len;
     if ((len = self->body_bytes_read - self->pipe_sender.bytes_sent) > H2O_PULL_SENDVEC_MAX_SIZE) {
-        if (send_state == H2O_SEND_STATE_FINAL)
+        if (!h2o_send_state_is_in_progress(send_state))
             send_state = H2O_SEND_STATE_IN_PROGRESS;
         len = H2O_PULL_SENDVEC_MAX_SIZE;
     }
