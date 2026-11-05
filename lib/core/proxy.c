@@ -740,8 +740,7 @@ static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *e
         detach_client(self);
         h2o_req_log_error(self->src_req, "lib/core/proxy.c", "%s", errstr);
         h2o_send_error_502(self->src_req, "Gateway Error", errstr, 0);
-        /* stop reading the request body; tunnels are excluded, as the protocol handlers close them once the response is sent */
-        if (self->src_req->proceed_req != NULL && !self->src_req->is_tunnel_req)
+        if (self->src_req->proceed_req != NULL)
             self->src_req->proceed_req(self->src_req, h2o_httpclient_error_refused_stream);
         return NULL;
     }
