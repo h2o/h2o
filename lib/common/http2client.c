@@ -303,6 +303,16 @@ static int extract_content_length(const h2o_headers_t *headers, size_t *content_
     return 1;
 }
 
+/**
+ * Returns if the response is ending before receiving the number of bytes specified by the content-length header field, in which
+ * case the response is malformed (RFC 9113 Section 8.1.1).
+ */
+static int body_is_shorter_than_content_length(struct st_h2o_http2client_stream_t *stream)
+{
+    return !stream->input.message_body_forbidden && stream->input.remaining_content_length != SIZE_MAX &&
+           stream->input.remaining_content_length != 0;
+}
+
 static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2client_stream_t *stream, const uint8_t *src,
                    size_t len, const char **err_desc, int is_end_stream)
 {
@@ -368,16 +378,17 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
         ret = H2O_HTTP2_ERROR_PROTOCOL;
         goto Failed;
     }
+    int body_is_short = is_end_stream && body_is_shorter_than_content_length(stream);
 
     h2o_httpclient_on_head_t on_head = {.version = 0x200,
                                         .status = stream->input.status,
                                         .msg = h2o_iovec_init(NULL, 0),
                                         .headers = stream->input.headers.entries,
                                         .num_headers = stream->input.headers.size};
-    stream->super._cb.on_body =
-        stream->super._cb.on_head(&stream->super, is_end_stream ? h2o_httpclient_error_is_eos : NULL, &on_head);
+    stream->super._cb.on_body = stream->super._cb.on_head(
+        &stream->super, is_end_stream && !body_is_short ? h2o_httpclient_error_is_eos : NULL, &on_head);
 
-    if (is_end_stream) {
+    if (is_end_stream && !body_is_short) {
         close_response(stream);
         return 0;
     }
@@ -393,6 +404,12 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
     }
 
     stream->state.res = STREAM_STATE_BODY;
+
+    /* the response head has been forwarded; report the error */
+    if (body_is_short) {
+        ret = H2O_HTTP2_ERROR_PROTOCOL;
+        goto Failed;
+    }
 
     return 0;
 
@@ -419,6 +436,10 @@ static int on_trailers(struct st_h2o_http2client_conn_t *conn, struct st_h2o_htt
             goto Failed;
         }
         return ret;
+    }
+    if (body_is_shorter_than_content_length(stream)) {
+        ret = H2O_HTTP2_ERROR_PROTOCOL;
+        goto Failed;
     }
 
     if (stream->super._cb.on_body(&stream->super, h2o_httpclient_error_is_eos, stream->input.trailers.entries,
@@ -579,15 +600,21 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
     h2o_http2_window_consume_window(&conn->input.window, payload.length);
     h2o_http2_window_consume_window(&stream->input.window, payload.length);
 
-    int is_final = (frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0;
-    if (stream->super._cb.on_body(&stream->super, is_final ? h2o_httpclient_error_is_eos : NULL, NULL, 0) != 0) {
+    const char *errstr = NULL;
+    if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0)
+        errstr = body_is_shorter_than_content_length(stream) ? h2o_httpclient_error_protocol_violation
+                                                             : h2o_httpclient_error_is_eos;
+    if (stream->super._cb.on_body(&stream->super, errstr, NULL, 0) != 0) {
         stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_INTERNAL);
         close_stream(stream);
         return 0;
     }
 
-    if (is_final) {
+    if (errstr == h2o_httpclient_error_is_eos) {
         close_response(stream);
+    } else if (errstr != NULL) {
+        stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
+        close_stream(stream);
     } else {
         /* update connection-level window */
         enqueue_window_update(stream->conn, 0, &stream->conn->input.window, H2O_HTTP2_SETTINGS_CLIENT_CONNECTION_WINDOW_SIZE);
