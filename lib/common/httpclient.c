@@ -44,6 +44,26 @@ const char h2o_httpclient_error_unexpected_101[] = "received unexpected 101 resp
  */
 const char h2o_httpclient_upgrade_to_connect[] = "\nCONNECT / CONNECT-UDP method";
 
+int h2o_httpclient__extract_content_length(const h2o_headers_t *headers, size_t *content_length, const char **err_desc)
+{
+    *content_length = SIZE_MAX;
+    for (size_t i = 0; i < headers->size; ++i) {
+        if (headers->entries[i].name == &H2O_TOKEN_CONTENT_LENGTH->buf) {
+            const h2o_iovec_t *value = &headers->entries[i].value;
+            if (*content_length != SIZE_MAX) {
+                *err_desc = "duplicate content-length";
+                return 0;
+            }
+            *content_length = h2o_strtosize(value->base, value->len);
+            if (*content_length == SIZE_MAX) {
+                *err_desc = "malformed content-length";
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 void h2o_httpclient_connection_pool_init(h2o_httpclient_connection_pool_t *connpool, h2o_socketpool_t *sockpool)
 {
     connpool->socketpool = sockpool;

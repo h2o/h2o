@@ -283,26 +283,6 @@ static void call_callback_with_error(struct st_h2o_http2client_stream_t *stream,
     }
 }
 
-static int extract_content_length(const h2o_headers_t *headers, size_t *content_length, const char **err_desc)
-{
-    *content_length = SIZE_MAX;
-    for (size_t i = 0; i < headers->size; ++i) {
-        if (headers->entries[i].name == &H2O_TOKEN_CONTENT_LENGTH->buf) {
-            const h2o_iovec_t *value = &headers->entries[i].value;
-            if (*content_length != SIZE_MAX) {
-                *err_desc = "duplicate content-length";
-                return 0;
-            }
-            *content_length = h2o_strtosize(value->base, value->len);
-            if (*content_length == SIZE_MAX) {
-                *err_desc = "malformed content-length";
-                return 0;
-            }
-        }
-    }
-    return 1;
-}
-
 /**
  * Returns if the response is ending before receiving the number of bytes specified by the content-length header field, in which
  * case the response is malformed (RFC 9113 Section 8.1.1).
@@ -374,7 +354,7 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
     if (stream->input.status == 204 || stream->input.status == 304)
         stream->input.message_body_forbidden = 1;
 
-    if (!extract_content_length(&stream->input.headers, &stream->input.remaining_content_length, err_desc)) {
+    if (!h2o_httpclient__extract_content_length(&stream->input.headers, &stream->input.remaining_content_length, err_desc)) {
         ret = H2O_HTTP2_ERROR_PROTOCOL;
         goto Failed;
     }

@@ -423,6 +423,11 @@ void h2o_httpclient__connect_h3(h2o_httpclient_t **client, h2o_mem_pool_t *pool,
                                 h2o_httpclient_connection_pool_t *connpool, h2o_url_t *target, const char *upgrade_to,
                                 h2o_httpclient_connect_cb cb);
 /**
+ * internal API for obtaining the value of the content-length header field; `*content_length` is set to SIZE_MAX if the header field
+ * is absent. Returns zero if the header field is duplicated or malformed.
+ */
+int h2o_httpclient__extract_content_length(const h2o_headers_t *headers, size_t *content_length, const char **err_desc);
+/**
  * internal API for checking if the stream is to be turned into a tunnel
  */
 static int h2o_httpclient__tunnel_is_ready(h2o_httpclient_t *client, int status, int http_version);

@@ -63,6 +63,11 @@ struct st_h2o_http3client_req_t {
      */
     uint64_t bytes_left_in_data_frame;
     /**
+     * number of bytes of the response body yet to be received, as specified by the content-length header field, or SIZE_MAX if the
+     * header field is absent
+     */
+    size_t remaining_content_length;
+    /**
      *
      */
     h2o_buffer_t *sendbuf;
@@ -114,6 +119,10 @@ struct st_h2o_http3client_req_t {
      * flags
      */
     unsigned offered_datagram_flow_id : 1;
+    /**
+     * if the response does not carry a body (i.e., the response to a HEAD request, or the status code being 204 or 304)
+     */
+    unsigned message_body_forbidden : 1;
 };
 
 static quicly_error_t handle_input_expect_data_frame(struct st_h2o_http3client_req_t *req, const uint8_t **src,
@@ -424,6 +433,15 @@ static void notify_response_error(struct st_h2o_http3client_req_t *req, const ch
     req->response_state = H2O_HTTP3CLIENT_RESPONSE_STATE_CLOSED;
 }
 
+/**
+ * Returns if the response is ending before receiving the number of bytes specified by the content-length header field, in which
+ * case the response is malformed (RFC 9114 Section 4.1.2).
+ */
+static int body_is_shorter_than_content_length(struct st_h2o_http3client_req_t *req)
+{
+    return !req->message_body_forbidden && req->remaining_content_length != SIZE_MAX && req->remaining_content_length != 0;
+}
+
 static int call_on_body(struct st_h2o_http3client_req_t *req, const char *errstr)
 {
     assert(req->response_state == H2O_HTTP3CLIENT_RESPONSE_STATE_BODY);
@@ -438,12 +456,23 @@ static int call_on_body(struct st_h2o_http3client_req_t *req, const char *errstr
 static quicly_error_t handle_input_data_payload(struct st_h2o_http3client_req_t *req, const uint8_t **src, const uint8_t *src_end,
                                                 quicly_error_t err, const char **err_desc)
 {
+    const char *errstr = NULL;
+
     /* save data, update states */
     if (req->bytes_left_in_data_frame != 0) {
         size_t payload_bytes = req->bytes_left_in_data_frame;
         if (src_end - *src < payload_bytes)
             payload_bytes = src_end - *src;
-        h2o_buffer_append(&req->recvbuf.body, *src, payload_bytes);
+        /* Responses without a body cannot carry content, and the content cannot exceed content-length (RFC 9114 Section 4.1.2).
+         * Forward the bytes up to the limit, then report the error. */
+        size_t body_bytes = payload_bytes, max_body_bytes = req->message_body_forbidden ? 0 : req->remaining_content_length;
+        if (body_bytes > max_body_bytes) {
+            body_bytes = max_body_bytes;
+            errstr = h2o_httpclient_error_protocol_violation;
+        }
+        if (req->remaining_content_length != SIZE_MAX)
+            req->remaining_content_length -= body_bytes;
+        h2o_buffer_append(&req->recvbuf.body, *src, body_bytes);
         *src += payload_bytes;
         req->bytes_left_in_data_frame -= payload_bytes;
     }
@@ -451,13 +480,18 @@ static quicly_error_t handle_input_data_payload(struct st_h2o_http3client_req_t 
         req->handle_input = handle_input_expect_data_frame;
 
     /* call the handler */
-    const char *errstr = NULL;
-    if (*src == src_end && err != 0) {
-        /* FIXME also check content-length? see what other protocol handlers do */
-        errstr = err == ERROR_EOS && req->bytes_left_in_data_frame == 0 ? h2o_httpclient_error_is_eos : h2o_httpclient_error_io;
+    if (errstr == NULL && *src == src_end && err != 0) {
+        if (err == ERROR_EOS && req->bytes_left_in_data_frame == 0) {
+            errstr = body_is_shorter_than_content_length(req) ? h2o_httpclient_error_protocol_violation
+                                                              : h2o_httpclient_error_is_eos;
+        } else {
+            errstr = h2o_httpclient_error_io;
+        }
     }
     if (call_on_body(req, errstr) != 0)
         return H2O_HTTP3_ERROR_INTERNAL;
+    if (errstr == h2o_httpclient_error_protocol_violation)
+        return H2O_HTTP3_ERROR_MESSAGE;
 
     return 0;
 }
@@ -590,13 +624,28 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     if (h2o_httpclient__tunnel_is_ready(&req->super, status, on_head.version)) {
         on_head.forward_datagram.write_ = write_datagrams;
         on_head.forward_datagram.read_ = &req->on_read_datagrams;
+    } else {
+        if (status == 204 || status == 304)
+            req->message_body_forbidden = 1;
+        if (!h2o_httpclient__extract_content_length(&headers, &req->remaining_content_length, err_desc)) {
+            notify_response_error(req, h2o_httpclient_error_protocol_violation);
+            return H2O_HTTP3_ERROR_MESSAGE;
+        }
     }
-    req->super._cb.on_body = req->super._cb.on_head(&req->super, frame_is_eos ? h2o_httpclient_error_is_eos : NULL, &on_head);
+    int body_is_short = frame_is_eos && body_is_shorter_than_content_length(req);
+    req->super._cb.on_body = req->super._cb.on_head(
+        &req->super, frame_is_eos && !body_is_short ? h2o_httpclient_error_is_eos : NULL, &on_head);
     if (req->super._cb.on_body == NULL) {
         req->response_state = H2O_HTTP3CLIENT_RESPONSE_STATE_CLOSED;
         return frame_is_eos ? 0 : H2O_HTTP3_ERROR_INTERNAL;
     }
     req->response_state = H2O_HTTP3CLIENT_RESPONSE_STATE_BODY;
+
+    /* the response head has been forwarded; report the error */
+    if (body_is_short) {
+        call_on_body(req, h2o_httpclient_error_protocol_violation);
+        return H2O_HTTP3_ERROR_MESSAGE;
+    }
 
     /* handle body */
     req->handle_input = handle_input_expect_data_frame;
@@ -728,7 +777,7 @@ static void on_receive(quicly_stream_t *qs, size_t off, const void *input, size_
     req->recvbuf.prev_bytes_available = quicly_recvstate_bytes_available(&req->quic->recvstate);
 
     /* cleanup */
-    if (quicly_recvstate_transfer_complete(&req->quic->recvstate)) {
+    if (err == 0 && quicly_recvstate_transfer_complete(&req->quic->recvstate)) {
         /* destroy the request if send-side is already closed, otherwise wait until the send-side gets closed */
         if (quicly_sendstate_transfer_complete(&req->quic->sendstate)) {
             detach_stream(req);
@@ -785,6 +834,9 @@ void start_request(struct st_h2o_http3client_req_t *req)
         return;
     }
     req->quic->data = req;
+
+    if (h2o_memis(method.base, method.len, H2O_STRLIT("HEAD")))
+        req->message_body_forbidden = 1;
 
     /* send request (TODO optimize) */
     h2o_iovec_t protocol = {};
@@ -909,6 +961,7 @@ void h2o_httpclient__connect_h3(h2o_httpclient_t **_client, h2o_mem_pool_t *pool
                   do_update_window},
         .conn = conn,
         .proceed_req = {.cb = NULL, .bytes_inflight = SIZE_MAX},
+        .remaining_content_length = SIZE_MAX,
     };
     req->super._cb.on_connect = cb;
     h2o_buffer_init(&req->sendbuf, &h2o_socket_buffer_prototype);
