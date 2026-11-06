@@ -482,6 +482,7 @@ static quicly_error_t handle_input_data_payload(struct st_h2o_http3client_req_t 
     /* call the handler */
     if (errstr == NULL && *src == src_end && err != 0) {
         if (err == ERROR_EOS && req->bytes_left_in_data_frame == 0) {
+            /* if the body is shorter than advertised by content-length, forward the bytes received, then report the error */
             errstr = body_is_shorter_than_content_length(req) ? h2o_httpclient_error_protocol_violation
                                                               : h2o_httpclient_error_is_eos;
         } else {

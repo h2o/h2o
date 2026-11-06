@@ -562,8 +562,8 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
     const char *errstr = NULL;
     size_t body_len = payload.length;
     if (stream->input.remaining_content_length != SIZE_MAX) {
+        /* if the body is longer than advertised by content-length, forward the bytes up to content-length, then report the error */
         if (body_len > stream->input.remaining_content_length) {
-            /* forward the bytes up to content-length, then report the error */
             body_len = stream->input.remaining_content_length;
             errstr = h2o_httpclient_error_protocol_violation;
         }
@@ -582,6 +582,7 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
 
     h2o_http2_window_consume_window(&stream->input.window, frame->length);
 
+    /* if the body is shorter than advertised by content-length, forward the bytes received, then report the error */
     if (errstr == NULL && (frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0)
         errstr = body_is_shorter_than_content_length(stream) ? h2o_httpclient_error_protocol_violation
                                                              : h2o_httpclient_error_is_eos;
