@@ -747,6 +747,19 @@ static void test_response_content_length(void)
     ok(err_desc == h2o_hpack_err_invalid_content_length_header);
     ok(headers.size == 1);
 
+    /* in trailers, content-length is dropped, even when duplicated or malformed */
+    {
+        h2o_hpack_header_table_t table = {.hpack_capacity = 4096};
+        h2o_iovec_t input = h2o_iovec_init(H2O_STRLIT(CONTENT_LENGTH("5") CONTENT_LENGTH("a") X_FOO));
+        headers = (h2o_headers_t){};
+        err_desc = NULL;
+        ok(h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &table, NULL, &headers, NULL, NULL, (const uint8_t *)input.base,
+                                    input.len, &err_desc) == 0);
+        ok(headers.size == 1);
+        ok(headers.entries[0].name != &H2O_TOKEN_CONTENT_LENGTH->buf);
+        h2o_hpack_dispose_header_table(&table);
+    }
+
     h2o_mem_clear_pool(&pool);
 #undef STATUS_200
 #undef CONTENT_LENGTH

@@ -405,13 +405,12 @@ SendRSTStream:
 static int on_trailers(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2client_stream_t *stream, const uint8_t *src,
                        size_t len, const char **err_desc)
 {
-    size_t dummy_content_length;
     int ret;
 
     assert(stream->state.res == STREAM_STATE_BODY);
 
     if ((ret = h2o_hpack_parse_response(stream->super.pool, h2o_hpack_decode_header, &conn->input.header_table, NULL,
-                                        &stream->input.trailers, &dummy_content_length, NULL, src, len, err_desc)) != 0) {
+                                        &stream->input.trailers, NULL, NULL, src, len, err_desc)) != 0) {
         if (ret == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
             ret = H2O_HTTP2_ERROR_PROTOCOL;
             goto Failed;

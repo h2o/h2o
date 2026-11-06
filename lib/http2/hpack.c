@@ -641,7 +641,8 @@ int h2o_hpack_parse_response(h2o_mem_pool_t *pool, h2o_hpack_decode_header_cb de
 {
     if (status != NULL)
         *status = 0;
-    *content_length = SIZE_MAX;
+    if (content_length != NULL)
+        *content_length = SIZE_MAX;
 
     const uint8_t *src_end = src + len;
     size_t num_headers_decoded = 0;
@@ -715,8 +716,9 @@ int h2o_hpack_parse_response(h2o_mem_pool_t *pool, h2o_hpack_decode_header_cb de
                 if (token->flags.is_hpack_special) {
                     if (token == H2O_TOKEN_CONTENT_LENGTH) {
                         /* duplicate or malformed content-length is a soft error, as the response is malformed but the decoding of
-                         * the header block can continue */
-                        if (*content_length != SIZE_MAX || (*content_length = h2o_strtosize(value.base, value.len)) == SIZE_MAX) {
+                         * the header block can continue; content-length is ignored if not requested (i.e., in trailers) */
+                        if (content_length != NULL &&
+                            (*content_length != SIZE_MAX || (*content_length = h2o_strtosize(value.base, value.len)) == SIZE_MAX)) {
                             if (*err_desc == NULL)
                                 *err_desc = h2o_hpack_err_invalid_content_length_header;
                         }

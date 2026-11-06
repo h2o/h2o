@@ -83,6 +83,7 @@ int h2o_qpack_parse_request(h2o_mem_pool_t *pool, h2o_qpack_decoder_t *qpack, in
 /**
  * Parses a QPACK response. The input should be the *payload* of the HTTP/3 HEADERS frame. `outbuf` should be at least
  * H2O_HPACK_ENCODE_INT_MAX_LENGTH long. `num_blocked` and `blocked_ref` follow the same rules as `h2o_qpack_parse_request`.
+ * `status`, `headers`, `content_length`, and `datagram_flow_id` follow the same rules as `h2o_hpack_parse_response`.
  */
 int h2o_qpack_parse_response(h2o_mem_pool_t *pool, h2o_qpack_decoder_t *qpack, int64_t stream_id, int *status,
                              h2o_headers_t *headers, size_t *content_length, h2o_iovec_t *datagram_flow_id, uint64_t num_blocked,
