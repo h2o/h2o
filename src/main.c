@@ -2356,7 +2356,7 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
             return -1;
         }
     }
-    long min_version_options = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3; /* default is >= TLSv1 */
+    long min_version_options = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1; /* default is >= TLSv1.2 */
     if (min_version != NULL) {
 #define MAP(tok, op)                                                                                                               \
     if (strcasecmp((*min_version)->data.scalar, tok) == 0) {                                                                       \
