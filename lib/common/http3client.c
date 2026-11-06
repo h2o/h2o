@@ -439,7 +439,7 @@ static void notify_response_error(struct st_h2o_http3client_req_t *req, const ch
  */
 static int body_is_shorter_than_content_length(struct st_h2o_http3client_req_t *req)
 {
-    return !req->message_body_forbidden && req->remaining_content_length != SIZE_MAX && req->remaining_content_length != 0;
+    return req->remaining_content_length != SIZE_MAX && req->remaining_content_length != 0;
 }
 
 static int call_on_body(struct st_h2o_http3client_req_t *req, const char *errstr)
@@ -463,15 +463,16 @@ static quicly_error_t handle_input_data_payload(struct st_h2o_http3client_req_t 
         size_t payload_bytes = req->bytes_left_in_data_frame;
         if (src_end - *src < payload_bytes)
             payload_bytes = src_end - *src;
-        /* Responses without a body cannot carry content, and the content cannot exceed content-length (RFC 9114 Section 4.1.2).
-         * Forward the bytes up to the limit, then report the error. */
-        size_t body_bytes = payload_bytes, max_body_bytes = req->message_body_forbidden ? 0 : req->remaining_content_length;
-        if (body_bytes > max_body_bytes) {
-            body_bytes = max_body_bytes;
-            errstr = h2o_httpclient_error_protocol_violation;
-        }
-        if (req->remaining_content_length != SIZE_MAX)
+        size_t body_bytes = payload_bytes;
+        if (req->remaining_content_length != SIZE_MAX) {
+            /* if the body is longer than advertised by content-length, forward the bytes up to content-length, then report the
+             * error (RFC 9114 Section 4.1.2) */
+            if (body_bytes > req->remaining_content_length) {
+                body_bytes = req->remaining_content_length;
+                errstr = h2o_httpclient_error_protocol_violation;
+            }
             req->remaining_content_length -= body_bytes;
+        }
         h2o_buffer_append(&req->recvbuf.body, *src, body_bytes);
         *src += payload_bytes;
         req->bytes_left_in_data_frame -= payload_bytes;
@@ -645,6 +646,9 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
         req->message_body_forbidden = 1;
     }
     on_head.content_length = req->remaining_content_length;
+    /* responses that do not carry content (RFC 9110 Section 6.4.1) are checked as having a content-length of zero */
+    if (req->message_body_forbidden)
+        req->remaining_content_length = 0;
     int body_is_short = frame_is_eos && body_is_shorter_than_content_length(req);
     req->super._cb.on_body = req->super._cb.on_head(
         &req->super, frame_is_eos && !body_is_short ? h2o_httpclient_error_is_eos : NULL, &on_head);

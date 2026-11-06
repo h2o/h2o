@@ -289,8 +289,7 @@ static void call_callback_with_error(struct st_h2o_http2client_stream_t *stream,
  */
 static int body_is_shorter_than_content_length(struct st_h2o_http2client_stream_t *stream)
 {
-    return !stream->input.message_body_forbidden && stream->input.remaining_content_length != SIZE_MAX &&
-           stream->input.remaining_content_length != 0;
+    return stream->input.remaining_content_length != SIZE_MAX && stream->input.remaining_content_length != 0;
 }
 
 static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2client_stream_t *stream, const uint8_t *src,
@@ -362,14 +361,17 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
         stream->input.message_body_forbidden = 1;
     }
 
-    int body_is_short = is_end_stream && body_is_shorter_than_content_length(stream);
-
     h2o_httpclient_on_head_t on_head = {.version = 0x200,
                                         .status = stream->input.status,
                                         .msg = h2o_iovec_init(NULL, 0),
                                         .headers = stream->input.headers.entries,
                                         .num_headers = stream->input.headers.size,
                                         .content_length = stream->input.remaining_content_length};
+    /* responses that do not carry content (RFC 9110 Section 6.4.1) are checked as having a content-length of zero */
+    if (stream->input.message_body_forbidden)
+        stream->input.remaining_content_length = 0;
+    int body_is_short = is_end_stream && body_is_shorter_than_content_length(stream);
+
     stream->super._cb.on_body = stream->super._cb.on_head(
         &stream->super, is_end_stream && !body_is_short ? h2o_httpclient_error_is_eos : NULL, &on_head);
 
@@ -522,31 +524,6 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
         return 0;
 
     if (stream->state.res != STREAM_STATE_BODY) {
-        stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
-        call_callback_with_error(stream, h2o_httpclient_error_protocol_violation);
-        close_stream(stream);
-        return 0;
-    }
-
-    /**
-     * RFC7230 Section 3.3.
-     *
-     *  Responses to the HEAD request method (Section 4.3.2 of [RFC7231]) never
-     *  include a message body because the associated response header fields
-     *  (e.g., Transfer-Encoding, Content-Length, etc.), if present, indicate
-     *  only what their values would have been if the request method had been
-     *  GET (Section 4.3.1 of [RFC7231]).
-     *
-     *  2xx (Successful) responses to a CONNECT request method (Section 4.3.6
-     *  of [RFC7231]) switch to tunnel mode instead of having a message body.
-     *
-     *  All 1xx (Informational), 204 (No Content), and 304 (Not Modified)
-     *  responses do not include a message body.
-     *
-     *  All other responses do include a message body, although the body might
-     *  be of zero length.
-     */
-    if (stream->input.message_body_forbidden && payload.length != 0) {
         stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
         call_callback_with_error(stream, h2o_httpclient_error_protocol_violation);
         close_stream(stream);

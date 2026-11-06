@@ -45,12 +45,11 @@ static quicly_error_t feed_data(struct st_h2o_http3client_req_t *req, const char
     return handle_input_data_payload(req, &src, src_end, err, &err_desc);
 }
 
-static void setup_req(struct st_h2o_http3client_req_t *req, size_t content_length, int message_body_forbidden)
+static void setup_req(struct st_h2o_http3client_req_t *req, size_t content_length)
 {
     *req = (struct st_h2o_http3client_req_t){
         .remaining_content_length = content_length,
         .response_state = H2O_HTTP3CLIENT_RESPONSE_STATE_BODY,
-        .message_body_forbidden = message_body_forbidden,
     };
     req->super._cb.on_body = on_body;
     h2o_buffer_init(&req->recvbuf.body, &h2o_socket_buffer_prototype);
@@ -66,14 +65,14 @@ static void test_content_length(void)
     struct st_h2o_http3client_req_t req;
 
     /* exact */
-    setup_req(&req, 2, 0);
+    setup_req(&req, 2);
     ok(feed_data(&req, "ab", ERROR_EOS) == 0);
     ok(on_body_errstr == h2o_httpclient_error_is_eos);
     ok(body_is(&req, "ab"));
     h2o_buffer_dispose(&req.recvbuf.body);
 
     /* the response ends before content-length is reached; the bytes are forwarded, then the error is reported */
-    setup_req(&req, 5, 0);
+    setup_req(&req, 5);
     ok(feed_data(&req, "ab", 0) == 0);
     ok(on_body_errstr == NULL);
     ok(feed_data(&req, "c", ERROR_EOS) == H2O_HTTP3_ERROR_MESSAGE);
@@ -82,14 +81,14 @@ static void test_content_length(void)
     h2o_buffer_dispose(&req.recvbuf.body);
 
     /* more bytes than content-length; the bytes up to content-length are forwarded, then the error is reported */
-    setup_req(&req, 2, 0);
+    setup_req(&req, 2);
     ok(feed_data(&req, "abcd", 0) == H2O_HTTP3_ERROR_MESSAGE);
     ok(on_body_errstr == h2o_httpclient_error_protocol_violation);
     ok(body_is(&req, "ab"));
     h2o_buffer_dispose(&req.recvbuf.body);
 
     /* same, but the excess is in the second frame */
-    setup_req(&req, 3, 0);
+    setup_req(&req, 3);
     ok(feed_data(&req, "ab", 0) == 0);
     ok(on_body_errstr == NULL);
     ok(feed_data(&req, "cd", 0) == H2O_HTTP3_ERROR_MESSAGE);
@@ -98,21 +97,21 @@ static void test_content_length(void)
     h2o_buffer_dispose(&req.recvbuf.body);
 
     /* no content-length */
-    setup_req(&req, SIZE_MAX, 0);
+    setup_req(&req, SIZE_MAX);
     ok(feed_data(&req, "abcd", ERROR_EOS) == 0);
     ok(on_body_errstr == h2o_httpclient_error_is_eos);
     ok(body_is(&req, "abcd"));
     h2o_buffer_dispose(&req.recvbuf.body);
 
-    /* response that does not carry a body, with non-zero content-length */
-    setup_req(&req, 5, 1);
+    /* zero content-length, which is also the case for responses that do not carry content */
+    setup_req(&req, 0);
     ok(feed_data(&req, "", ERROR_EOS) == 0);
     ok(on_body_errstr == h2o_httpclient_error_is_eos);
     ok(body_is(&req, ""));
     h2o_buffer_dispose(&req.recvbuf.body);
 
-    /* response that does not carry a body, carrying content; nothing is forwarded */
-    setup_req(&req, SIZE_MAX, 1);
+    /* same, but carrying content; nothing is forwarded */
+    setup_req(&req, 0);
     ok(feed_data(&req, "abc", ERROR_EOS) == H2O_HTTP3_ERROR_MESSAGE);
     ok(on_body_errstr == h2o_httpclient_error_protocol_violation);
     ok(body_is(&req, ""));
@@ -155,7 +154,7 @@ static void test_last_frame_not_data(void)
 
     for (size_t i = 0; i < sizeof(frame_types); ++i) {
         /* the response is complete */
-        setup_req(&req, 2, 0);
+        setup_req(&req, 2);
         req.conn = &conn;
         ok(feed_data(&req, "ab", 0) == 0);
         ok(feed_last_frame(&req, handle_input_expect_data_frame, frame_types[i]) == 0);
@@ -163,7 +162,7 @@ static void test_last_frame_not_data(void)
         h2o_buffer_dispose(&req.recvbuf.body);
 
         /* the response ends before content-length is reached */
-        setup_req(&req, 5, 0);
+        setup_req(&req, 5);
         req.conn = &conn;
         ok(feed_data(&req, "ab", 0) == 0);
         ok(feed_last_frame(&req, handle_input_expect_data_frame, frame_types[i]) == H2O_HTTP3_ERROR_MESSAGE);

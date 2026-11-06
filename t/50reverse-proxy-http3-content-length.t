@@ -70,6 +70,9 @@ sub run_case {
         my $actual_exit = $? >> 8;
         unlike $resp, qr{Operation timed out}, "the response is not left incomplete on a persistent connection";
         like $resp, qr{^< HTTP/1\.1 $status }m, "response head is forwarded";
+        # the content-length of a HEAD response is forwarded, although the HTTP client checks the body against zero
+        like $resp, qr{^< content-length: 5\r?$}mi, "content-length is forwarded"
+            if $curl_opts eq "-I";
         is $actual_exit, $exit, "curl exit code";
         like $resp, qr{Re-using existing connection}, "connection is reused"
             if $exit == 0;
