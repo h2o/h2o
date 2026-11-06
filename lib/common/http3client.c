@@ -480,7 +480,7 @@ static quicly_error_t handle_input_data_payload(struct st_h2o_http3client_req_t 
         req->handle_input = handle_input_expect_data_frame;
 
     /* call the handler */
-    if (errstr == NULL && *src == src_end && err != 0) {
+    if (*src == src_end && err != 0 && errstr == NULL) {
         if (err == ERROR_EOS && req->bytes_left_in_data_frame == 0) {
             /* At the end of the stream, report EOS, or an error if the body is shorter than advertised by content-length; in the
              * latter case, the bytes received are forwarded before the error. */
