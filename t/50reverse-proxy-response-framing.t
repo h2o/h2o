@@ -1,6 +1,8 @@
 use strict;
 use warnings;
+use IO::Select;
 use IO::Socket::INET;
+use Socket qw(MSG_PEEK);
 use Test::More;
 use t::Util;
 
@@ -59,8 +61,66 @@ subtest 'repeated transfer-encoding with content-length between' => sub {
         "5\r\nhello\r\n0\r\n\r\n", undef, 1);
 };
 
+subtest 'upstream connection reuse' => sub {
+    # control: a chunked response can be followed by the next one
+    ok upstream_is_reused('HTTP/1.1', ['Transfer-Encoding: chunked']), 'chunked';
+    # RFC 9112 Section 6.3: transfer-encoding and content-length together might indicate smuggling
+    ok !upstream_is_reused('HTTP/1.1', ['Transfer-Encoding: chunked', 'Content-Length: 0']), 'chunked and content-length';
+    # RFC 9112 Section 6.1: the framing of an HTTP/1.0 message carrying transfer-encoding is faulty
+    ok !upstream_is_reused('HTTP/1.0', ['Transfer-Encoding: chunked']), 'chunked over HTTP/1.0';
+};
+
 undef $server;
 done_testing;
+
+# Sends two requests through h2o, responding to each with given HTTP version and headers (plus "connection: keep-alive") and a
+# chunked body. Returns if the second request was sent over the same upstream connection.
+sub upstream_is_reused {
+    my ($version, $headers) = @_;
+    local $SIG{ALRM} = sub { die "upstream reuse test timed out\n" };
+    alarm 10;
+
+    my $upstream;
+    my $reused;
+    for my $i (1, 2) {
+        my $client = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$server->{port}")
+            or die "connect failed: $!";
+        print $client "GET /proxy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        if ($i == 2) {
+            # wait for the request to arrive either on the existing connection or on a new one
+            my $select = IO::Select->new($listener, $upstream);
+            while (!defined $reused) {
+                for my $fh ($select->can_read) {
+                    if ($fh == $listener) {
+                        $reused = 0;
+                    } else {
+                        my $buf = '';
+                        $upstream->recv($buf, 1, MSG_PEEK);
+                        if (length $buf != 0) {
+                            $reused = 1;
+                        } else {
+                            $select->remove($upstream); # closed by h2o
+                        }
+                    }
+                    last if defined $reused;
+                }
+            }
+        }
+        $upstream = $listener->accept or die "accept failed: $!"
+            unless $reused;
+        while (my $line = <$upstream>) {
+            last if $line eq "\r\n";
+        }
+        print $upstream "$version 200 OK\r\n", join("\r\n", @$headers),
+            "\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        my $response = do { local $/; <$client> };
+        like $response, qr{^HTTP/1\.1 200 OK\r\n.*\r\n\r\n}s, "response $i";
+    }
+    close $upstream;
+
+    alarm 0;
+    return $reused;
+}
 
 sub check_response {
     my ($headers, $body, $expect_chunked, $expect_error) = @_;
