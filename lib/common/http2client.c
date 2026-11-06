@@ -517,7 +517,7 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
     h2o_http2_window_consume_window(&conn->input.window, frame->length);
     enqueue_window_update(conn, 0, &conn->input.window, H2O_HTTP2_SETTINGS_CLIENT_CONNECTION_WINDOW_SIZE);
 
-    /* save the input in the request body buffer, or send error (and close the stream) */
+    /* nothing more to do if the stream has already been closed */
     if (stream == NULL)
         return 0;
 
