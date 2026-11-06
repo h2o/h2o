@@ -470,6 +470,9 @@ static void on_head(h2o_socket_t *sock, const char *err)
                     on_error(client, h2o_httpclient_error_http1_unexpected_transfer_encoding);
                     return;
                 }
+                /* RFC 9112 Section 6.1: transfer-encoding over HTTP/1.0 is faulty and MUST be closed */
+                if (version == 0x100)
+                    keepalive = -1;
                 continue;
             } else if (token == H2O_TOKEN_CONTENT_LENGTH) {
                 /* Content-Length: invalid if it does not parse or if they contain contradicting values; duplicates are dropped */
