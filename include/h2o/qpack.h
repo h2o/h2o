@@ -85,9 +85,9 @@ int h2o_qpack_parse_request(h2o_mem_pool_t *pool, h2o_qpack_decoder_t *qpack, in
  * H2O_HPACK_ENCODE_INT_MAX_LENGTH long. `num_blocked` and `blocked_ref` follow the same rules as `h2o_qpack_parse_request`.
  */
 int h2o_qpack_parse_response(h2o_mem_pool_t *pool, h2o_qpack_decoder_t *qpack, int64_t stream_id, int *status,
-                             h2o_headers_t *headers, h2o_iovec_t *datagram_flow_id, uint64_t num_blocked, uint64_t *blocked_ref,
-                             h2o_qpack_section_stats_t *stats_updated, uint8_t *outbuf, size_t *outbufsize, const uint8_t *src,
-                             size_t len, const char **err_desc);
+                             h2o_headers_t *headers, size_t *content_length, h2o_iovec_t *datagram_flow_id, uint64_t num_blocked,
+                             uint64_t *blocked_ref, h2o_qpack_section_stats_t *stats_updated, uint8_t *outbuf, size_t *outbufsize,
+                             const uint8_t *src, size_t len, const char **err_desc);
 
 h2o_qpack_encoder_t *h2o_qpack_create_encoder(uint32_t header_table_size, uint64_t max_blocked);
 void h2o_qpack_destroy_encoder(h2o_qpack_encoder_t *qpack);

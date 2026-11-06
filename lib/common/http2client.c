@@ -300,21 +300,25 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
     h2o_mem_pool_t *pool;
     int *status;
     h2o_headers_t *headers;
+    size_t *content_length;
     int dummy_status;
     h2o_headers_t dummy_headers = {0};
+    size_t dummy_content_length;
 
     if (stream != NULL) {
         pool = stream->super.pool;
         status = &stream->input.status;
         headers = &stream->input.headers;
+        content_length = &stream->input.remaining_content_length;
     } else {
         pool = &conn->rst_streams_pool;
         status = &dummy_status;
         headers = &dummy_headers;
+        content_length = &dummy_content_length;
     }
 
-    if ((ret = h2o_hpack_parse_response(pool, h2o_hpack_decode_header, &conn->input.header_table, status, headers, NULL, src, len,
-                                        err_desc)) != 0) {
+    if ((ret = h2o_hpack_parse_response(pool, h2o_hpack_decode_header, &conn->input.header_table, status, headers, content_length,
+                                        NULL, src, len, err_desc)) != 0) {
         if (ret == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
             if (stream == NULL)
                 return 0;
@@ -351,20 +355,21 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
         return 0;
     }
 
-    if (stream->input.status == 204 || stream->input.status == 304)
+    if (h2o_httpclient__tunnel_is_ready(&stream->super, stream->input.status, 0x200)) {
+        /* content-length of a response that establishes a tunnel is not used (RFC 9110 Sections 8.6 and 9.3.6) */
+        stream->input.remaining_content_length = SIZE_MAX;
+    } else if (stream->input.status == 204 || stream->input.status == 304) {
         stream->input.message_body_forbidden = 1;
-
-    if (!h2o_httpclient__extract_content_length(&stream->input.headers, &stream->input.remaining_content_length, err_desc)) {
-        ret = H2O_HTTP2_ERROR_PROTOCOL;
-        goto Failed;
     }
+
     int body_is_short = is_end_stream && body_is_shorter_than_content_length(stream);
 
     h2o_httpclient_on_head_t on_head = {.version = 0x200,
                                         .status = stream->input.status,
                                         .msg = h2o_iovec_init(NULL, 0),
                                         .headers = stream->input.headers.entries,
-                                        .num_headers = stream->input.headers.size};
+                                        .num_headers = stream->input.headers.size,
+                                        .content_length = stream->input.remaining_content_length};
     stream->super._cb.on_body = stream->super._cb.on_head(
         &stream->super, is_end_stream && !body_is_short ? h2o_httpclient_error_is_eos : NULL, &on_head);
 
@@ -405,12 +410,13 @@ SendRSTStream:
 static int on_trailers(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2client_stream_t *stream, const uint8_t *src,
                        size_t len, const char **err_desc)
 {
+    size_t dummy_content_length;
     int ret;
 
     assert(stream->state.res == STREAM_STATE_BODY);
 
     if ((ret = h2o_hpack_parse_response(stream->super.pool, h2o_hpack_decode_header, &conn->input.header_table, NULL,
-                                        &stream->input.trailers, NULL, src, len, err_desc)) != 0) {
+                                        &stream->input.trailers, &dummy_content_length, NULL, src, len, err_desc)) != 0) {
         if (ret == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
             ret = H2O_HTTP2_ERROR_PROTOCOL;
             goto Failed;

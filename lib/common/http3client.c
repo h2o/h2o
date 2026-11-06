@@ -574,8 +574,9 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     }
     h2o_qpack_section_stats_t unused = {0};
     if ((ret = h2o_qpack_parse_response(req->super.pool, req->conn->super.qpack.dec, req->quic->stream_id, &status, &headers,
-                                        &datagram_flow_id, 0 /* client has no blocked-streams budget */, NULL, &unused, header_ack,
-                                        &header_ack_len, frame.payload, frame.length, err_desc)) != 0 &&
+                                        &req->remaining_content_length, &datagram_flow_id,
+                                        0 /* client has no blocked-streams budget */, NULL, &unused, header_ack, &header_ack_len,
+                                        frame.payload, frame.length, err_desc)) != 0 &&
         ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
         if (ret == H2O_HTTP2_ERROR_INCOMPLETE) {
             /* the request is blocked by the QPACK stream */
@@ -630,14 +631,12 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     if (h2o_httpclient__tunnel_is_ready(&req->super, status, on_head.version)) {
         on_head.forward_datagram.write_ = write_datagrams;
         on_head.forward_datagram.read_ = &req->on_read_datagrams;
-    } else {
-        if (status == 204 || status == 304)
-            req->message_body_forbidden = 1;
-        if (!h2o_httpclient__extract_content_length(&headers, &req->remaining_content_length, err_desc)) {
-            notify_response_error(req, h2o_httpclient_error_protocol_violation);
-            return H2O_HTTP3_ERROR_MESSAGE;
-        }
+        /* content-length of a response that establishes a tunnel is not used (RFC 9110 Sections 8.6 and 9.3.6) */
+        req->remaining_content_length = SIZE_MAX;
+    } else if (status == 204 || status == 304) {
+        req->message_body_forbidden = 1;
     }
+    on_head.content_length = req->remaining_content_length;
     int body_is_short = frame_is_eos && body_is_shorter_than_content_length(req);
     req->super._cb.on_body = req->super._cb.on_head(
         &req->super, frame_is_eos && !body_is_short ? h2o_httpclient_error_is_eos : NULL, &on_head);

@@ -83,6 +83,16 @@ typedef struct st_h2o_httpclient_on_head_t {
     h2o_header_t *headers;
     size_t num_headers;
     int header_requires_dup;
+    /**
+     * value of the content-length header field as decoded by the HTTP client, or SIZE_MAX if the header field is absent or if a
+     * tunnel is being established
+     */
+    size_t content_length;
+    /**
+     * value of the connection header field as decoded by the HTTP/1 client (multiple fields are combined), or {NULL, 0} if the
+     * header field is absent; HTTP/2 and HTTP/3 do not have the header field
+     */
+    h2o_iovec_t connection;
     struct {
         h2o_httpclient_forward_datagram_cb write_, *read_;
     } forward_datagram;
@@ -422,11 +432,6 @@ extern quicly_receive_datagram_frame_t h2o_httpclient_http3_on_receive_datagram_
 void h2o_httpclient__connect_h3(h2o_httpclient_t **client, h2o_mem_pool_t *pool, void *data, h2o_httpclient_ctx_t *ctx,
                                 h2o_httpclient_connection_pool_t *connpool, h2o_url_t *target, const char *upgrade_to,
                                 h2o_httpclient_connect_cb cb);
-/**
- * internal API for obtaining the value of the content-length header field; `*content_length` is set to SIZE_MAX if the header field
- * is absent. Returns zero if the header field is duplicated or malformed.
- */
-int h2o_httpclient__extract_content_length(const h2o_headers_t *headers, size_t *content_length, const char **err_desc);
 /**
  * internal API for checking if the stream is to be turned into a tunnel
  */

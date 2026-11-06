@@ -27,7 +27,10 @@ for my $lengths ([0], [5], ['invalid'], [0, 5]) {
             my @headers = (map { "Content-Length: $_" } @$lengths);
             push @headers, 'Transfer-Encoding: chunked';
             @headers = reverse @headers if $reverse;
-            check_response(\@headers, "5\r\nhello\r\n0\r\n\r\n", 1);
+            # content-length that does not parse or that contains contradicting values is rejected even when transfer-encoding
+            # is found
+            my $expect_error = $lengths->[0] eq 'invalid' || @$lengths > 1;
+            check_response(\@headers, "5\r\nhello\r\n0\r\n\r\n", 1, $expect_error);
         };
     }
 }

@@ -548,8 +548,9 @@ static void do_test_inherit_invalid(h2o_iovec_t first_input, h2o_iovec_t second_
     { /* add header with invalid name, valid value */
         int status;
         h2o_headers_t headers = {};
+        size_t content_length;
         const char *err_desc = NULL;
-        int ret = h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &table, &status, &headers, NULL,
+        int ret = h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &table, &status, &headers, &content_length, NULL,
                                            (const uint8_t *)first_input.base, first_input.len, &err_desc);
         ok(ret == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR);
         ok(err_desc == expected_first_err_desc);
@@ -563,8 +564,9 @@ static void do_test_inherit_invalid(h2o_iovec_t first_input, h2o_iovec_t second_
     { /* check that the invalid_name is inherited */
         int status;
         h2o_headers_t headers = {};
+        size_t content_length;
         const char *err_desc = NULL;
-        int ret = h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &table, &status, &headers, NULL,
+        int ret = h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &table, &status, &headers, &content_length, NULL,
                                            (const uint8_t *)second_input.base, second_input.len, &err_desc);
         if (expected_second_err_desc == NULL) {
             ok(ret == 0);
@@ -639,19 +641,19 @@ static void test_dynamic_table_size_update(void)
     h2o_mem_pool_t pool;
     h2o_mem_init_pool(&pool);
     h2o_headers_t headers = {};
+    size_t content_length;
     const char *err_desc = NULL;
     int status, ret;
 
     /* first response */
     h2o_hpack_flatten_response(&buf, &encoder, 1024, 1, H2O_HTTP2_SETTINGS_DEFAULT.max_frame_size, 200, NULL, 0, NULL, 12345, 0);
-    ret = h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &decoder, &status, &headers, NULL, (uint8_t *)buf->bytes + 9,
-                                   buf->size - 9, &err_desc);
+    ret = h2o_hpack_parse_response(&pool, h2o_hpack_decode_header, &decoder, &status, &headers, &content_length, NULL,
+                                   (uint8_t *)buf->bytes + 9, buf->size - 9, &err_desc);
     ok(ret == 0);
     ok(decoder.hpack_capacity == 1024); /* check that capacity has changed */
     ok(status == 200);
-    ok(headers.size == 1);
-    ok(headers.entries[0].name == &H2O_TOKEN_CONTENT_LENGTH->buf);
-    ok(h2o_memis(headers.entries[0].value.base, headers.entries[0].value.len, H2O_STRLIT("12345")));
+    ok(headers.size == 0);
+    ok(content_length == 12345);
 
     h2o_mem_clear_pool(&pool);
     h2o_buffer_dispose(&buf);
@@ -693,6 +695,64 @@ static void test_more_soft_errors(void)
     do_test_more_soft_error((const uint8_t[]){0x03, 'a', 'b', 0x20}, 4, 0, h2o_iovec_init(H2O_STRLIT("ab ")));
 }
 
+static int parse_response_content_length(h2o_mem_pool_t *pool, h2o_iovec_t input, size_t *content_length, h2o_headers_t *headers,
+                                         const char **err_desc)
+{
+    h2o_hpack_header_table_t table = {.hpack_capacity = 4096};
+    int status, ret;
+
+    *headers = (h2o_headers_t){};
+    *err_desc = NULL;
+    ret = h2o_hpack_parse_response(pool, h2o_hpack_decode_header, &table, &status, headers, content_length, NULL,
+                                   (const uint8_t *)input.base, input.len, err_desc);
+    h2o_hpack_dispose_header_table(&table);
+    return ret;
+}
+
+static void test_response_content_length(void)
+{
+#define STATUS_200 "\x88"
+#define CONTENT_LENGTH(v) "\x0f\x0d" /* literal without indexing, name: content-length */ "\x01" v
+#define X_FOO                                                                                                                      \
+    "\x00\x05x-foo\x01"                                                                                                            \
+    "a"
+    h2o_mem_pool_t pool;
+    h2o_headers_t headers;
+    const char *err_desc;
+    size_t content_length;
+
+    h2o_mem_init_pool(&pool);
+
+    /* valid; the value is returned rather than being included in the header fields */
+    ok(parse_response_content_length(&pool, h2o_iovec_init(H2O_STRLIT(STATUS_200 CONTENT_LENGTH("5") X_FOO)), &content_length,
+                                     &headers, &err_desc) == 0);
+    ok(content_length == 5);
+    ok(headers.size == 1);
+    ok(headers.entries[0].name != &H2O_TOKEN_CONTENT_LENGTH->buf);
+
+    /* absent */
+    ok(parse_response_content_length(&pool, h2o_iovec_init(H2O_STRLIT(STATUS_200 X_FOO)), &content_length, &headers, &err_desc) ==
+       0);
+    ok(content_length == SIZE_MAX);
+
+    /* duplicate is a soft error; the remaining header fields are decoded */
+    ok(parse_response_content_length(&pool, h2o_iovec_init(H2O_STRLIT(STATUS_200 CONTENT_LENGTH("5") CONTENT_LENGTH("5") X_FOO)),
+                                     &content_length, &headers, &err_desc) == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR);
+    ok(err_desc == h2o_hpack_err_invalid_content_length_header);
+    ok(headers.size == 1);
+
+    /* malformed is a soft error */
+    ok(parse_response_content_length(&pool, h2o_iovec_init(H2O_STRLIT(STATUS_200 CONTENT_LENGTH("a") X_FOO)), &content_length,
+                                     &headers, &err_desc) == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR);
+    ok(err_desc == h2o_hpack_err_invalid_content_length_header);
+    ok(headers.size == 1);
+
+    h2o_mem_clear_pool(&pool);
+#undef STATUS_200
+#undef CONTENT_LENGTH
+#undef X_FOO
+}
+
 void test_lib__http2__hpack(void)
 {
     subtest("hpack", test_hpack);
@@ -702,4 +762,5 @@ void test_lib__http2__hpack(void)
     subtest("inherit-invalid", test_inherit_invalid);
     subtest("dynamic-table-size-update", test_dynamic_table_size_update);
     subtest("empty-header-name", test_more_soft_errors);
+    subtest("response-content-length", test_response_content_length);
 }

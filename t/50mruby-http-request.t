@@ -450,7 +450,7 @@ hosts:
             q = env['QUERY_STRING']
             headers = q.empty? ? nil : { 'Connection' => q }
             resp = http_request("http://$upstream_hostport/echo-remote-port", { :headers => headers }).join
-            resp[1]['upstream-connection'] = resp[1]['connection'] || 'keep-alive'
+            resp[1]['upstream-connection'] = resp[1]['x-request-connection'] || 'keep-alive'
             resp
           }
 EOT
