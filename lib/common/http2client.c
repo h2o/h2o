@@ -308,6 +308,7 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
         pool = stream->super.pool;
         status = &stream->input.status;
         headers = &stream->input.headers;
+        *headers = (h2o_headers_t){NULL}; /* start a new list, keeping the one passed for the preceding 1xx response intact */
         content_length = &stream->input.remaining_content_length;
     } else {
         pool = &conn->rst_streams_pool;
@@ -333,6 +334,10 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
     if (100 <= stream->input.status && stream->input.status <= 199) {
         if (stream->input.status == 101) {
             ret = H2O_HTTP2_ERROR_PROTOCOL; // TODO is this alright?
+            goto Failed;
+        }
+        if (is_end_stream) {
+            ret = H2O_HTTP2_ERROR_PROTOCOL;
             goto Failed;
         }
         if (stream->input.status == 100 && stream->send_own_expect) {
