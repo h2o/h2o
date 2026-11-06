@@ -575,7 +575,8 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     h2o_qpack_section_stats_t unused = {0};
     if ((ret = h2o_qpack_parse_response(req->super.pool, req->conn->super.qpack.dec, req->quic->stream_id, &status, &headers,
                                         &datagram_flow_id, 0 /* client has no blocked-streams budget */, NULL, &unused, header_ack,
-                                        &header_ack_len, frame.payload, frame.length, err_desc)) != 0) {
+                                        &header_ack_len, frame.payload, frame.length, err_desc)) != 0 &&
+        ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
         if (ret == H2O_HTTP2_ERROR_INCOMPLETE) {
             /* the request is blocked by the QPACK stream */
             req->handle_input = NULL; /* FIXME */
@@ -588,6 +589,11 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     }
     if (header_ack_len != 0)
         h2o_http3_send_qpack_header_ack(&req->conn->super, header_ack, header_ack_len);
+    /* the field section has been decoded but the response is malformed (RFC 9114 Section 4.1.2) */
+    if (ret == H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
+        notify_response_error(req, *err_desc);
+        return H2O_HTTP3_ERROR_MESSAGE;
+    }
 
     if (datagram_flow_id.base != NULL) {
         if (!req->offered_datagram_flow_id) {

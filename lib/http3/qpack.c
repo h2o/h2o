@@ -878,11 +878,14 @@ int h2o_qpack_parse_response(h2o_mem_pool_t *pool, h2o_qpack_decoder_t *qpack, i
         return 0;
     ctx.stats = stats_updated;
     if ((ret = h2o_hpack_parse_response(pool, decode_header, &ctx, status, headers, datagram_flow_id, src, src_end - src,
-                                        err_desc)) != 0)
-        return normalize_error_code(ret);
+                                        err_desc)) != 0) {
+        /* bail out if the error is a hard error, otherwise build header ack then return */
+        if (ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR)
+            return normalize_error_code(ret);
+    }
 
     *outbufsize = send_header_ack(qpack, &ctx, outbuf, stream_id);
-    return 0;
+    return ret;
 }
 
 h2o_qpack_encoder_t *h2o_qpack_create_encoder(uint32_t header_table_size, uint64_t max_blocked)
