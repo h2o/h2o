@@ -582,7 +582,8 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
 
     h2o_http2_window_consume_window(&stream->input.window, frame->length);
 
-    /* if the body is shorter than advertised by content-length, forward the bytes received, then report the error */
+    /* At the end of the stream, report EOS, or an error if the body is shorter than advertised by content-length; in the latter
+     * case, the bytes received are forwarded before the error. */
     if (errstr == NULL && (frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0)
         errstr = body_is_shorter_than_content_length(stream) ? h2o_httpclient_error_protocol_violation
                                                              : h2o_httpclient_error_is_eos;
