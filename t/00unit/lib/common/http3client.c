@@ -119,7 +119,68 @@ static void test_content_length(void)
     h2o_buffer_dispose(&req.recvbuf.body);
 }
 
+static const char *on_head_errstr;
+
+static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errstr, h2o_httpclient_on_head_t *args)
+{
+    on_head_errstr = errstr;
+    return NULL;
+}
+
+/**
+ * Feeds a frame that is not DATA to the given handler, with the stream ending with the frame. Returns the error code returned by the
+ * handler.
+ */
+static quicly_error_t feed_last_frame(struct st_h2o_http3client_req_t *req,
+                                      quicly_error_t (*handler)(struct st_h2o_http3client_req_t *, const uint8_t **,
+                                                                const uint8_t *, quicly_error_t, const char **),
+                                      uint8_t frame_type)
+{
+    const uint8_t frame[] = {frame_type, 0}, *src = frame;
+    const char *err_desc = NULL;
+
+    req->handle_input = handler;
+    on_head_errstr = NULL;
+    on_body_errstr = NULL;
+    quicly_error_t ret = handler(req, &src, frame + sizeof(frame), ERROR_EOS, &err_desc);
+    ok(src == frame + sizeof(frame));
+    return ret;
+}
+
+static void test_last_frame_not_data(void)
+{
+    struct st_h2o_httpclient__h3_conn_t conn = {.super = {.max_frame_payload_size = 16384}};
+    struct st_h2o_http3client_req_t req;
+    static const uint8_t frame_types[] = {H2O_HTTP3_FRAME_TYPE_HEADERS /* trailers */, 0x21 /* reserved */};
+
+    for (size_t i = 0; i < sizeof(frame_types); ++i) {
+        /* the response is complete */
+        setup_req(&req, 2, 0);
+        req.conn = &conn;
+        ok(feed_data(&req, "ab", 0) == 0);
+        ok(feed_last_frame(&req, handle_input_expect_data_frame, frame_types[i]) == 0);
+        ok(on_body_errstr == h2o_httpclient_error_is_eos);
+        h2o_buffer_dispose(&req.recvbuf.body);
+
+        /* the response ends before content-length is reached */
+        setup_req(&req, 5, 0);
+        req.conn = &conn;
+        ok(feed_data(&req, "ab", 0) == 0);
+        ok(feed_last_frame(&req, handle_input_expect_data_frame, frame_types[i]) == H2O_HTTP3_ERROR_MESSAGE);
+        ok(on_body_errstr == h2o_httpclient_error_protocol_violation);
+        h2o_buffer_dispose(&req.recvbuf.body);
+    }
+
+    /* the stream ends before the response head is received */
+    req = (struct st_h2o_http3client_req_t){.conn = &conn, .response_state = H2O_HTTP3CLIENT_RESPONSE_STATE_HEAD};
+    req.super._cb.on_head = on_head;
+    ok(feed_last_frame(&req, handle_input_expect_headers, 0x21) == 0);
+    ok(on_head_errstr == h2o_httpclient_error_io);
+    ok(req.response_state == H2O_HTTP3CLIENT_RESPONSE_STATE_CLOSED);
+}
+
 void test_lib__common__http3client_c(void)
 {
     subtest("content-length", test_content_length);
+    subtest("last-frame-not-data", test_last_frame_not_data);
 }

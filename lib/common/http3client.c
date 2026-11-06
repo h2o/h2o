@@ -519,6 +519,7 @@ quicly_error_t handle_input_expect_data_frame(struct st_h2o_http3client_req_t *r
         }
         switch (frame.type) {
         case H2O_HTTP3_FRAME_TYPE_DATA:
+            req->bytes_left_in_data_frame = frame.length;
             break;
         case H2O_HTTP3_FRAME_TYPE_HEADERS:
             if (req->super.upgrade_to != NULL)
@@ -526,9 +527,11 @@ quicly_error_t handle_input_expect_data_frame(struct st_h2o_http3client_req_t *r
             /* flow continues */
         default:
             /* FIXME handle push_promise, trailers */
-            return 0;
+            /* unless the stream ended with this frame, wait for the next frame */
+            if (*src != src_end || err == 0)
+                return 0;
+            break;
         }
-        req->bytes_left_in_data_frame = frame.length;
     }
 
     /* unexpected close of DATA frame is handled by handle_input_data_payload. We rely on the function to detect if the DATA frame
@@ -569,6 +572,9 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
             *err_desc = "received DATA frame before HEADERS";
             return H2O_HTTP3_ERROR_FRAME_UNEXPECTED;
         default:
+            /* unless the stream ended with this frame, wait for the HEADERS frame */
+            if (frame_is_eos)
+                notify_response_error(req, h2o_httpclient_error_io);
             return 0;
         }
     }
