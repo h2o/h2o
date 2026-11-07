@@ -74,7 +74,7 @@ sub run_case {
         like $resp, qr{^< content-length: 5\r?$}mi, "content-length is forwarded"
             if $curl_opts eq "-I";
         is $actual_exit, $exit, "curl exit code";
-        like $resp, qr{Re-using existing connection}, "connection is reused"
+        like $resp, qr{Re-?using existing (?:http: )?connection}, "connection is reused"
             if $exit == 0;
         if (defined $body) {
             my $actual_body = -e "$tempdir/body" ? do { open my $fh, "<", "$tempdir/body" or die "failed to open $tempdir/body:$!"; local $/; <$fh> } : "";
