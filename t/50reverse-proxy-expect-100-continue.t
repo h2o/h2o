@@ -285,6 +285,10 @@ EOT
         like $headers, qr{^HTTP/[0-9.]+ 200}im, '200 status';
         like $req_headers, qr{^expect: *100-continue}im, 'expect header works';
         is $req_body, 'request body', 'body works';
+
+        note 'request without body';
+        ($headers, $body) = run_prog("$curl -X POST -H 'expect: 100-continue' --silent --dump-header /dev/stderr $proto://127.0.0.1:$port/");
+        like $headers, qr{^HTTP/[0-9.]+ 200}im, '200 status';
     });
 
     subtest 'send req headers and body simultaneously' => sub {
