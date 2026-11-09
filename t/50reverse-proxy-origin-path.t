@@ -78,6 +78,8 @@ hosts:
     paths:
       /:
         proxy.reverse.url: http://127.0.0.1:$upstream_port/echo-request-uri
+      /sub:
+        proxy.reverse.url: http://127.0.0.1:$upstream_port/echo-request-uri
 EOT
     my $fetch = sub {
         my $path = shift;
@@ -86,13 +88,17 @@ EOT
             or die "unexpected response: $resp";
         +($1, $`);
     };
-    subtest "within" => sub {
-        my ($status, $body) = $fetch->("/abc");
-        is $status, 200, "status";
-        is $body, "/echo-request-uri/abc", "upstream request-uri";
-    };
-    # `/echo-request-uri-x` shares the prefix with the path of the origin, but is not within it
-    for my $path ("/..", "/../echo-request-uri-x") {
+    for my $t (["/abc", "/echo-request-uri/abc"], ["/sub", "/echo-request-uri"], ["/sub/abc", "/echo-request-uri/abc"]) {
+        my ($path, $expected) = @$t;
+        subtest $path => sub {
+            my ($status, $body) = $fetch->($path);
+            is $status, 200, "status";
+            is $body, $expected, "upstream request-uri";
+        };
+    }
+    # `/echo-request-uri-x` shares the prefix with the path of the origin, but is not within it; when `/sub` is delimited by `%2F`,
+    # the remainder would be concatenated to the last segment of the path of the origin
+    for my $path ("/..", "/../echo-request-uri-x", "/sub%2f-x", "/sub%2fa/../abc") {
         subtest $path => sub {
             my ($status, $body) = $fetch->($path);
             is $status, 400, "status";

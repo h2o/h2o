@@ -806,10 +806,12 @@ static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *e
         h2o_iovec_t append = req->path;
         /* The path is sent without normalization, below the path of the origin. Refuse paths that the origin might resolve to a
          * location above that, e.g., due to dot-segments that went above root when the request was routed, or due to `%2F` being
-         * treated differently. */
+         * treated differently. A path not starting with `/` is also refused, as it is a remainder following `%2F` that delimited
+         * the matched path, which would be concatenated to the last segment of the path of the origin. */
         if (!(origin->path.len == 1 && origin->path.base[0] == '/')) {
             size_t pathlen = req->query_at != SIZE_MAX ? req->query_at : req->path.len;
-            if (path_climbs_up(req->path.base, pathlen, 0) || path_climbs_up(req->path.base, pathlen, 1)) {
+            if ((pathlen != 0 && req->path.base[0] != '/') || path_climbs_up(req->path.base, pathlen, 0) ||
+                path_climbs_up(req->path.base, pathlen, 1)) {
                 detach_client(self);
                 h2o_send_error_400(req, "Invalid Request", "Invalid Request", 0);
                 if (self->src_req->proceed_req != NULL)
