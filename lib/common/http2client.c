@@ -362,7 +362,10 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
     if (h2o_httpclient__tunnel_is_ready(&stream->super, stream->input.status, 0x200)) {
         /* content-length of a response that establishes a tunnel is not used (RFC 9110 Sections 8.6 and 9.3.6) */
         stream->input.remaining_content_length = SIZE_MAX;
-    } else if (stream->input.status == 204 || stream->input.status == 304) {
+    } else if (stream->input.status == 204) {
+        stream->input.remaining_content_length = SIZE_MAX;
+        stream->input.message_body_forbidden = 1;
+    } else if (stream->input.status == 304) {
         stream->input.message_body_forbidden = 1;
     }
 

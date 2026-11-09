@@ -84,8 +84,8 @@ typedef struct st_h2o_httpclient_on_head_t {
     size_t num_headers;
     int header_requires_dup;
     /**
-     * value of the content-length header field as decoded by the HTTP client, or SIZE_MAX if the header field is absent or if a
-     * tunnel is being established
+     * value of the content-length header field as decoded by the HTTP client, or SIZE_MAX if the header field is absent, if a
+     * tunnel is being established, or if the status is 204 (such responses cannot carry the header field; RFC 9110 Section 8.6)
      */
     size_t content_length;
     /**

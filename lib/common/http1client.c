@@ -562,20 +562,25 @@ static void on_head(h2o_socket_t *sock, const char *err)
     /* recognize hop-by-hop response headers */
     reader = on_body_until_close;
     if (!h2o_httpclient__tunnel_is_ready(&client->super, http_status, version)) {
-        switch (transfer_encoding) {
-        case TE_CHUNKED:
-            /* precond: _body_decoder.chunked is zero-filled */
-            client->_body_decoder.chunked.decoder.consume_trailer = 1;
-            reader = on_body_chunked;
-            break;
-        case TE_IDENTITY:
-            break;
-        case TE_NOT_FOUND:
-            if (content_length != SIZE_MAX) {
-                client->_body_decoder.content_length.bytesleft = content_length;
-                reader = on_body_content_length;
+        if (http_status == 204 && !(transfer_encoding == TE_NOT_FOUND && content_length == SIZE_MAX)) {
+            /* 204 forbids use of t-e or c-l; if found, sanitize and close the connection */
+            keepalive = -1;
+        } else {
+            switch (transfer_encoding) {
+            case TE_CHUNKED:
+                /* precond: _body_decoder.chunked is zero-filled */
+                client->_body_decoder.chunked.decoder.consume_trailer = 1;
+                reader = on_body_chunked;
+                break;
+            case TE_IDENTITY:
+                break;
+            case TE_NOT_FOUND:
+                if (content_length != SIZE_MAX) {
+                    client->_body_decoder.content_length.bytesleft = content_length;
+                    reader = on_body_content_length;
+                }
+                break;
             }
-            break;
         }
         if (client->super.upgrade_to == h2o_httpclient_upgrade_to_connect) {
             /* Never pool a rejected CONNECT connection; it might contain optimistically forwarded tunnel data. */

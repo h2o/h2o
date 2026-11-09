@@ -667,7 +667,10 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
         on_head.forward_datagram.read_ = &req->on_read_datagrams;
         /* content-length of a response that establishes a tunnel is not used (RFC 9110 Sections 8.6 and 9.3.6) */
         req->remaining_content_length = SIZE_MAX;
-    } else if (status == 204 || status == 304) {
+    } else if (status == 204) {
+        req->remaining_content_length = SIZE_MAX;
+        req->message_body_forbidden = 1;
+    } else if (status == 304) {
         req->message_body_forbidden = 1;
     }
     on_head.content_length = req->remaining_content_length;

@@ -63,20 +63,24 @@ subtest 'repeated transfer-encoding with content-length between' => sub {
 
 subtest 'upstream connection reuse' => sub {
     # control: a chunked response can be followed by the next one
-    ok upstream_is_reused('HTTP/1.1', ['Transfer-Encoding: chunked']), 'chunked';
+    ok upstream_is_reused('HTTP/1.1', '200 OK', ['Transfer-Encoding: chunked']), 'chunked';
     # RFC 9112 Section 6.3: transfer-encoding and content-length together might indicate smuggling
-    ok !upstream_is_reused('HTTP/1.1', ['Transfer-Encoding: chunked', 'Content-Length: 0']), 'chunked and content-length';
+    ok !upstream_is_reused('HTTP/1.1', '200 OK', ['Transfer-Encoding: chunked', 'Content-Length: 0']), 'chunked and content-length';
     # RFC 9112 Section 6.1: the framing of an HTTP/1.0 message carrying transfer-encoding is faulty
-    ok !upstream_is_reused('HTTP/1.0', ['Transfer-Encoding: chunked']), 'chunked over HTTP/1.0';
+    ok !upstream_is_reused('HTTP/1.0', '200 OK', ['Transfer-Encoding: chunked']), 'chunked over HTTP/1.0';
+    # RFC 9110 Section 8.6, RFC 9112 Section 6.1: a 204 response carrying content-length or transfer-encoding might be followed by
+    # content
+    ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Content-Length: 5']), '204 with content-length';
+    ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Transfer-Encoding: chunked']), '204 with chunked';
 };
 
 undef $server;
 done_testing;
 
-# Sends two requests through h2o, responding to each with given HTTP version and headers (plus "connection: keep-alive") and a
-# chunked body. Returns if the second request was sent over the same upstream connection.
+# Sends two requests through h2o, responding to each with given HTTP version, status, and headers (plus "connection: keep-alive")
+# and a chunked body. Returns if the second request was sent over the same upstream connection.
 sub upstream_is_reused {
-    my ($version, $headers) = @_;
+    my ($version, $status, $headers) = @_;
     local $SIG{ALRM} = sub { die "upstream reuse test timed out\n" };
     alarm 10;
 
@@ -111,10 +115,13 @@ sub upstream_is_reused {
         while (my $line = <$upstream>) {
             last if $line eq "\r\n";
         }
-        print $upstream "$version 200 OK\r\n", join("\r\n", @$headers),
+        print $upstream "$version $status\r\n", join("\r\n", @$headers),
             "\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         my $response = do { local $/; <$client> };
-        like $response, qr{^HTTP/1\.1 200 OK\r\n.*\r\n\r\n}s, "response $i";
+        like $response, qr{^HTTP/1\.1 $status\r\n.*\r\n\r\n}s, "response $i";
+        # 204 responses cannot carry content-length (RFC 9110 Section 8.6)
+        unlike $response, qr{^content-length:}mi, "content-length is not forwarded"
+            if $status =~ /^204 /;
     }
     close $upstream;
 

@@ -73,6 +73,9 @@ sub run_case {
         # the content-length of a HEAD response is forwarded, although the HTTP client checks the body against zero
         like $resp, qr{^< content-length: 5\r?$}mi, "content-length is forwarded"
             if $curl_opts eq "-I";
+        # 204 responses cannot carry content-length (RFC 9110 Section 8.6)
+        unlike $resp, qr{^< content-length:}mi, "content-length is not forwarded"
+            if $status == 204;
         is $actual_exit, $exit, "curl exit code";
         like $resp, qr{Re-?using existing (?:http: )?connection}, "connection is reused"
             if $exit == 0;
