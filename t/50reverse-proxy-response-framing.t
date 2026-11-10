@@ -70,8 +70,8 @@ subtest 'upstream connection reuse' => sub {
     ok !upstream_is_reused('HTTP/1.0', '200 OK', ['Transfer-Encoding: chunked']), 'chunked over HTTP/1.0';
     # RFC 9110 Section 8.6, RFC 9112 Section 6.1: a 204 response carrying content-length or transfer-encoding might be followed by
     # content
-    ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Content-Length: 5']), '204 with content-length';
-    ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Transfer-Encoding: chunked']), '204 with chunked';
+    ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Content-Length: 5'], 'GET', ''), '204 with content-length';
+    ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Transfer-Encoding: chunked'], 'GET', ''), '204 with chunked';
     # responses that do not carry content: bytes following the head belong to no response
     ok upstream_is_reused('HTTP/1.1', '200 OK', ['Content-Length: 5'], 'HEAD', ''), 'HEAD';
     ok !upstream_is_reused('HTTP/1.1', '200 OK', ['Content-Length: 5'], 'HEAD', 'hello'), 'HEAD followed by bytes';
