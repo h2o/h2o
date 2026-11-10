@@ -72,15 +72,22 @@ subtest 'upstream connection reuse' => sub {
     # content
     ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Content-Length: 5']), '204 with content-length';
     ok !upstream_is_reused('HTTP/1.1', '204 No Content', ['Transfer-Encoding: chunked']), '204 with chunked';
+    # responses that do not carry content: bytes following the head belong to no response
+    ok upstream_is_reused('HTTP/1.1', '200 OK', ['Content-Length: 5'], 'HEAD', ''), 'HEAD';
+    ok !upstream_is_reused('HTTP/1.1', '200 OK', ['Content-Length: 5'], 'HEAD', 'hello'), 'HEAD followed by bytes';
+    ok !upstream_is_reused('HTTP/1.1', '204 No Content', [], 'GET', 'hello'), '204 followed by bytes';
+    ok !upstream_is_reused('HTTP/1.1', '304 Not Modified', ['Content-Length: 5'], 'GET', 'hello'), '304 followed by bytes';
 };
 
 undef $server;
 done_testing;
 
-# Sends two requests through h2o, responding to each with given HTTP version, status, and headers (plus "connection: keep-alive")
-# and a chunked body. Returns if the second request was sent over the same upstream connection.
+# Sends two requests through h2o, responding to each with given HTTP version, status, headers (plus "connection: keep-alive") and
+# body (a chunked body by default). Returns if the second request was sent over the same upstream connection.
 sub upstream_is_reused {
-    my ($version, $status, $headers) = @_;
+    my ($version, $status, $headers, $method, $body) = @_;
+    $method //= 'GET';
+    $body //= "5\r\nhello\r\n0\r\n\r\n";
     local $SIG{ALRM} = sub { die "upstream reuse test timed out\n" };
     alarm 10;
 
@@ -89,7 +96,7 @@ sub upstream_is_reused {
     for my $i (1, 2) {
         my $client = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$server->{port}")
             or die "connect failed: $!";
-        print $client "GET /proxy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        print $client "$method /proxy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         if ($i == 2) {
             # wait for the request to arrive either on the existing connection or on a new one
             my $select = IO::Select->new($listener, $upstream);
@@ -115,8 +122,7 @@ sub upstream_is_reused {
         while (my $line = <$upstream>) {
             last if $line eq "\r\n";
         }
-        print $upstream "$version $status\r\n", join("\r\n", @$headers),
-            "\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        print $upstream "$version $status\r\n", (map { "$_\r\n" } @$headers), "Connection: keep-alive\r\n\r\n$body";
         my $response = do { local $/; <$client> };
         like $response, qr{^HTTP/1\.1 $status\r\n.*\r\n\r\n}s, "response $i";
         # 204 responses cannot carry content-length (RFC 9110 Section 8.6)

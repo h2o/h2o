@@ -597,6 +597,9 @@ static void on_head(h2o_socket_t *sock, const char *err)
     if (client->_method_is_head || http_status == 204 || http_status == 304) {
         client->state.res = STREAM_STATE_CLOSED;
         client->super.timings.response_end_at = h2o_gettimeofday(client->super.ctx->loop);
+        /* as requests are not pipelined, bytes following the head belong to no response; do not reuse the connection */
+        if (sock->input->size > (size_t)rlen)
+            client->_do_keepalive = 0;
     } else {
         /* close the connection if impossible to determine the end of the response (RFC 7230 3.3.3) */
         if (reader == on_body_until_close)
