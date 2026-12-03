@@ -3803,6 +3803,11 @@ PRESERVE
 the headers sent by the client are forwarded as they are; this mode should be used only when H2O receives requests solely from TLS-terminating proxies that it trusts, and those proxies set the headers
 
 
+The client certificate is the one verified during the TLS handshake, using the client-ca-file of the host selected by SNI.
+When a listener is shared by multiple hosts, a client can send requests for any of those hosts on the same connection, and therefore the host to which a request is routed might be different from the host selected by SNI.
+If such hosts have different client-ca-files, it must be checked that the certificate is issued by a trusted CA, for example by using the client_cert_ca method of Access Control, or by the backend checking the trust anchor sent in the client-cert-chain header when EMIT-WITH-CHAIN is used.
+
+
 .RE
 .RE
 

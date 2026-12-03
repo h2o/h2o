@@ -492,6 +492,11 @@ The value is one of the following:
 <dt><code>PRESERVE</code></dt>
 <dd>the headers sent by the client are forwarded as they are; this mode should be used only when H2O receives requests solely from TLS-terminating proxies that it trusts, and those proxies set the headers</dd>
 </dl>
+<p>
+The client certificate is the one verified during the TLS handshake, using the <a href="configure/base_directives.html#client-ca-file"><code>client-ca-file</code></a> of the host selected by SNI.
+When a listener is shared by multiple hosts, a client can send requests for any of those hosts on the same connection, and therefore the host to which a request is routed might be different from the host selected by SNI.
+If such hosts have different <code>client-ca-file</code>s, it must be checked that the certificate is issued by a trusted CA, for example by using the <code>client_cert_ca</code> method of <a href="configure/access_control.html">Access Control</a>, or by the backend checking the trust anchor sent in the <code>client-cert-chain</code> header when <code>EMIT-WITH-CHAIN</code> is used.
+</p>
 
 </dd>
 <dt><a href="configure/syntax_and_structure.html#config_levels">Level</a>:</dt>
