@@ -457,6 +457,8 @@ static int call_on_body(struct st_h2o_http3client_req_t *req, const char *errstr
 {
     assert(req->response_state == H2O_HTTP3CLIENT_RESPONSE_STATE_BODY);
 
+    if (errstr == h2o_httpclient_error_is_eos)
+        req->super.timings.response_end_at = h2o_gettimeofday(req->super.ctx->loop);
     int ret = req->super._cb.on_body(&req->super, errstr, NULL, 0);
     if (errstr != NULL)
         req->response_state = H2O_HTTP3CLIENT_RESPONSE_STATE_CLOSED;
@@ -613,6 +615,9 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     }
 
     /* handle final response, creating tunnel object if necessary */
+    req->super.timings.response_start_at = h2o_gettimeofday(req->super.ctx->loop);
+    if (frame_is_eos)
+        req->super.timings.response_end_at = req->super.timings.response_start_at;
     h2o_httpclient_on_head_t on_head = {.version = 0x300,
                                         .msg = h2o_iovec_init(NULL, 0),
                                         .status = status,
@@ -678,6 +683,10 @@ static void on_send_emit(quicly_stream_t *qs, size_t off, void *dst, size_t *len
         if (req->sendbuf->size > off + *len)
             *wrote_all = 0;
     }
+
+    /* the last byte of the request is being sent (retransmissions do not update the timestamp) */
+    if (*wrote_all && !quicly_sendstate_is_open(&qs->sendstate) && h2o_timeval_is_null(&req->super.timings.request_end_at))
+        req->super.timings.request_end_at = h2o_gettimeofday(req->super.ctx->loop);
 }
 
 static void on_send_stop(quicly_stream_t *qs, quicly_error_t err)
@@ -850,6 +859,7 @@ void start_request(struct st_h2o_http3client_req_t *req)
         h2o_qpack_flatten_request(req->conn->super.qpack.enc, req->super.pool, req->quic->stream_id, NULL, method, url.scheme,
                                   url.authority, url.path, protocol, headers, num_headers, datagram_flow_id, &unused);
     h2o_buffer_append(&req->sendbuf, headers_frame.base, headers_frame.len);
+    req->super.timings.request_begin_at = h2o_gettimeofday(req->super.ctx->loop);
     if (body.len != 0)
         emit_data(req, body);
     if (req->proceed_req.cb != NULL) {
@@ -926,6 +936,9 @@ int do_write_req(h2o_httpclient_t *_client, h2o_iovec_t chunk, int is_end_stream
     if (is_end_stream) {
         assert(quicly_sendstate_is_open(&req->quic->sendstate));
         quicly_sendstate_shutdown(&req->quic->sendstate, req->quic->sendstate.acked.ranges[0].end + req->sendbuf->size);
+        /* everything buffered has already been emitted, and quicly sends a FIN-only frame without calling `on_send_emit` */
+        if (chunk.len == 0)
+            req->super.timings.request_end_at = h2o_gettimeofday(req->super.ctx->loop);
     } else {
         assert(chunk.len != 0);
     }

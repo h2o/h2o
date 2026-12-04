@@ -383,6 +383,10 @@ static int on_head(struct st_h2o_http2client_conn_t *conn, struct st_h2o_http2cl
         goto Failed;
     }
 
+    stream->super.timings.response_start_at = h2o_gettimeofday(stream->super.ctx->loop);
+    if (is_end_stream)
+        stream->super.timings.response_end_at = stream->super.timings.response_start_at;
+
     h2o_httpclient_on_head_t on_head = {.version = 0x200,
                                         .status = stream->input.status,
                                         .msg = h2o_iovec_init(NULL, 0),
@@ -435,6 +439,7 @@ static int on_trailers(struct st_h2o_http2client_conn_t *conn, struct st_h2o_htt
         return ret;
     }
 
+    stream->super.timings.response_end_at = h2o_gettimeofday(stream->super.ctx->loop);
     if (stream->super._cb.on_body(&stream->super, h2o_httpclient_error_is_eos, stream->input.trailers.entries,
                                   stream->input.trailers.size) != 0) {
         ret = H2O_HTTP2_ERROR_INTERNAL;
@@ -598,6 +603,8 @@ static int handle_data_frame(struct st_h2o_http2client_conn_t *conn, h2o_http2_f
     h2o_http2_window_consume_window(&stream->input.window, payload.length);
 
     int is_final = (frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0;
+    if (is_final)
+        stream->super.timings.response_end_at = h2o_gettimeofday(stream->super.ctx->loop);
     if (stream->super._cb.on_body(&stream->super, is_final ? h2o_httpclient_error_is_eos : NULL, NULL, 0) != 0) {
         stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_INTERNAL);
         close_stream(stream);
@@ -1170,6 +1177,9 @@ static void on_connection_ready(struct st_h2o_http2client_stream_t *stream, stru
                                   ? h2o_iovec_init(stream->super.upgrade_to, strlen(stream->super.upgrade_to))
                                   : h2o_iovec_init(NULL, 0),
                               headers, num_headers, stream->state.req == STREAM_STATE_CLOSED, stream->send_own_expect);
+    stream->super.timings.request_begin_at = h2o_gettimeofday(stream->super.ctx->loop);
+    if (stream->state.req == STREAM_STATE_CLOSED)
+        stream->super.timings.request_end_at = stream->super.timings.request_begin_at;
 
     if (stream->state.req == STREAM_STATE_BODY) {
         h2o_buffer_init(&stream->output.buf, &h2o_socket_buffer_prototype);
@@ -1292,6 +1302,9 @@ static void stream_emit_pending_data(struct st_h2o_http2client_stream_t *stream)
 
     h2o_http2_window_consume_window(&stream->conn->output.window, payload_size);
     h2o_http2_window_consume_window(&stream->output.window, payload_size);
+
+    if (end_stream)
+        stream->super.timings.request_end_at = h2o_gettimeofday(stream->super.ctx->loop);
 }
 
 static void do_emit_writereq(struct st_h2o_http2client_conn_t *conn)
