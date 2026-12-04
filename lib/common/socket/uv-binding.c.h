@@ -81,7 +81,7 @@ static void on_read_ssl(uv_stream_t *stream, ssize_t nread, const uv_buf_t *_unu
 {
     struct st_h2o_uv_socket_t *sock = stream->data;
     size_t prev_size = sock->super.input->size;
-    const char *err = h2o_socket_error_io;
+    const char *err = nread < 0 ? h2o_socket_error_io : NULL;
 
     if (nread > 0) {
         sock->super.ssl->input.encrypted->size += nread;
