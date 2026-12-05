@@ -138,6 +138,16 @@ struct st_h2o_http3_server_conn_t {
      */
     h2o_linklist_t streams_resp_settings_blocked;
     /**
+     * what the peer sent on its control stream about push IDs and shutdown (RFC 9114 5.2, 7.2.3, 7.2.7); this server never pushes, the
+     * values are kept to judge the frames that name them
+     */
+    struct {
+        uint64_t max_push_id;
+        uint64_t goaway_id;
+        unsigned has_max_push_id : 1;
+        unsigned has_goaway : 1;
+    } peer_control;
+    /**
      * next application-level timeout
      */
     h2o_timer_t timeout;
@@ -1497,6 +1507,20 @@ static int handle_input_expect_headers_process_connect(struct st_h2o_http3_serve
     return handle_input_expect_headers_process_request_immediately(stream, err_desc);
 }
 
+/**
+ * Connection-specific fields make a message malformed (RFC 9114 4.2). The header parser refuses the ones it flags as special; these
+ * two are only dropped on the way to the upstream, so they are looked for here.
+ */
+static int has_connection_specific_field(const h2o_headers_t *headers)
+{
+    for (size_t i = 0; i != headers->size; ++i) {
+        const h2o_iovec_t *name = headers->entries[i].name;
+        if (name == &H2O_TOKEN_KEEP_ALIVE->buf || name == &H2O_TOKEN_PROXY_CONNECTION->buf)
+            return 1;
+    }
+    return 0;
+}
+
 static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_stream_t *stream, const uint8_t **src,
                                                   const uint8_t *src_end, int in_generator, const char **err_desc)
 {
@@ -1544,7 +1568,7 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_str
                                        &stream->req.content_length, &expect, &datagram_flow_id_field, conn->num_qpack_blocked,
                                        &stream->qpack_blocked_ref, &stream->stats.req.qpack, header_ack, &header_ack_len,
                                        frame.payload, frame.length, err_desc)) != 0 &&
-        ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
+        ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR && ret != H2O_HTTP2_ERROR_PROTOCOL) {
         return ret;
     }
 
@@ -1561,6 +1585,12 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_str
     stream->recvbuf.handle_input = handle_input_expect_data;
     if (header_ack_len != 0)
         h2o_http3_send_qpack_header_ack(&conn->h3, header_ack, header_ack_len);
+
+    /* a malformed request is a stream error of type H3_MESSAGE_ERROR, not an error of the connection (RFC 9114 4.1.2) */
+    if (ret == H2O_HTTP2_ERROR_PROTOCOL || has_connection_specific_field(&stream->req.headers)) {
+        shutdown_stream(stream, H2O_HTTP3_ERROR_MESSAGE, H2O_HTTP3_ERROR_MESSAGE, 0, 0);
+        return 0;
+    }
 
     h2o_probe_log_request(&stream->req, stream->quic->stream_id);
 
@@ -1617,7 +1647,14 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_str
 
     /* check that all MUST pseudo headers exist, and that there are no other pseudo headers than MUST or MAY */
     if (!((header_exists_map & must_exist_map) == must_exist_map && (header_exists_map & ~(must_exist_map | may_exist_map)) == 0)) {
-        shutdown_stream(stream, H2O_HTTP3_ERROR_GENERAL_PROTOCOL, H2O_HTTP3_ERROR_GENERAL_PROTOCOL, 0, 0);
+        shutdown_stream(stream, H2O_HTTP3_ERROR_MESSAGE, H2O_HTTP3_ERROR_MESSAGE, 0, 0);
+        return 0;
+    }
+
+    /* a request for an http or https URI MUST carry :authority or Host, and it MUST NOT be empty (RFC 9114 4.3.1); the parser has
+     * moved Host into the authority when :authority is absent */
+    if (!is_connect && stream->req.input.authority.len == 0) {
+        shutdown_stream(stream, H2O_HTTP3_ERROR_MESSAGE, H2O_HTTP3_ERROR_MESSAGE, 0, 0);
         return 0;
     }
 
@@ -1907,6 +1944,20 @@ static quicly_error_t handle_priority_update_frame(struct st_h2o_http3_server_co
     return 0;
 }
 
+/**
+ * decodes the payload of CANCEL_PUSH, MAX_PUSH_ID and GOAWAY: one variable-length integer and nothing after it (RFC 9114 7.1)
+ */
+static quicly_error_t decode_id_frame(uint64_t *id, const uint8_t *payload, size_t len, const char **err_desc)
+{
+    const uint8_t *src = payload, *end = payload + len;
+
+    if ((*id = quicly_decodev(&src, end)) == UINT64_MAX || src != end) {
+        *err_desc = "malformed frame on the control stream";
+        return H2O_HTTP3_ERROR_FRAME;
+    }
+    return 0;
+}
+
 static void handle_control_stream_frame(h2o_http3_conn_t *_conn, uint64_t type, const uint8_t *payload, size_t len)
 {
     struct st_h2o_http3_server_conn_t *conn = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_conn_t, h3, _conn);
@@ -1942,6 +1993,36 @@ static void handle_control_stream_frame(h2o_http3_conn_t *_conn, uint64_t type, 
             if ((err = handle_priority_update_frame(conn, &frame)) != 0) {
                 err_desc = "invalid PRIORITY_UPDATE frame";
                 goto Fail;
+            }
+        } break;
+        case H2O_HTTP3_FRAME_TYPE_CANCEL_PUSH:
+        case H2O_HTTP3_FRAME_TYPE_MAX_PUSH_ID:
+        case H2O_HTTP3_FRAME_TYPE_GOAWAY: {
+            uint64_t id;
+            if ((err = decode_id_frame(&id, payload, len, &err_desc)) != 0)
+                goto Fail;
+            if (type == H2O_HTTP3_FRAME_TYPE_MAX_PUSH_ID) {
+                if (conn->peer_control.has_max_push_id && id < conn->peer_control.max_push_id) {
+                    err = H2O_HTTP3_ERROR_ID;
+                    err_desc = "MAX_PUSH_ID went down";
+                    goto Fail;
+                }
+                conn->peer_control.max_push_id = id;
+                conn->peer_control.has_max_push_id = 1;
+            } else if (type == H2O_HTTP3_FRAME_TYPE_CANCEL_PUSH) {
+                if (!conn->peer_control.has_max_push_id || id > conn->peer_control.max_push_id) {
+                    err = H2O_HTTP3_ERROR_ID;
+                    err_desc = "CANCEL_PUSH names a push ID that is not allowed";
+                    goto Fail;
+                }
+            } else {
+                if (conn->peer_control.has_goaway && id > conn->peer_control.goaway_id) {
+                    err = H2O_HTTP3_ERROR_ID;
+                    err_desc = "GOAWAY went up";
+                    goto Fail;
+                }
+                conn->peer_control.goaway_id = id;
+                conn->peer_control.has_goaway = 1;
             }
         } break;
         default:

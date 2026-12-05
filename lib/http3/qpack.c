@@ -846,8 +846,10 @@ int h2o_qpack_parse_request(h2o_mem_pool_t *pool, h2o_qpack_decoder_t *qpack, in
     if ((ret = h2o_hpack_parse_request(pool, decode_header, &ctx, method, scheme, authority, path, protocol, headers,
                                        pseudo_header_exists_map, content_length, expect, datagram_flow_id, src, src_end - src,
                                        err_desc)) != 0) {
-        /* bail out if the error is a hard error, otherwise build header ack then return */
-        if (ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR)
+        /* bail out if the error is a hard error, otherwise build header ack then return. A malformed message (the parser's
+         * H2O_HTTP2_ERROR_PROTOCOL: a pseudo-header repeated, misplaced or unknown, a connection-specific field) is not a failure
+         * of QPACK: the section was decoded, so it is acknowledged and the caller resets the one stream (RFC 9114 4.1.2). */
+        if (ret != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR && ret != H2O_HTTP2_ERROR_PROTOCOL)
             return normalize_error_code(ret);
     }
 
