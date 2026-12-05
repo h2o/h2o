@@ -381,8 +381,14 @@ static void control_stream_handle_input(h2o_http3_conn_t *conn, struct st_h2o_ht
                 h2o_quic_close_connection(&conn->super, ret, err_desc);
             break;
         }
-        if (h2o_http3_has_received_settings(conn) == (frame.type == H2O_HTTP3_FRAME_TYPE_SETTINGS) ||
-            frame.type == H2O_HTTP3_FRAME_TYPE_DATA) {
+        if (!h2o_http3_has_received_settings(conn)) {
+            /* the first frame of the control stream MUST be SETTINGS (RFC 9114 6.2.1) */
+            if (frame.type != H2O_HTTP3_FRAME_TYPE_SETTINGS) {
+                h2o_quic_close_connection(&conn->super, H2O_HTTP3_ERROR_MISSING_SETTINGS, "the first frame is not SETTINGS");
+                break;
+            }
+        } else if (frame.type == H2O_HTTP3_FRAME_TYPE_SETTINGS || frame.type == H2O_HTTP3_FRAME_TYPE_DATA ||
+                   frame.type == H2O_HTTP3_FRAME_TYPE_HEADERS || frame.type == H2O_HTTP3_FRAME_TYPE_PUSH_PROMISE) {
             h2o_quic_close_connection(&conn->super, H2O_HTTP3_ERROR_FRAME_UNEXPECTED, NULL);
             break;
         }
@@ -437,6 +443,15 @@ static void unknown_type_handle_input(h2o_http3_conn_t *conn, struct st_h2o_http
         stream->bytes_received = &conn->stats.bytes_received.qpack_decoder;
         stream->handle_input = qpack_decoder_stream_handle_input;
         break;
+    case H2O_HTTP3_STREAM_TYPE_PUSH_STREAM:
+        if (!quicly_is_client(conn->super.quic)) {
+            /* only a server opens push streams; a client that does is in error (RFC 9114 6.2.2) */
+            h2o_quic_close_connection(&conn->super, H2O_HTTP3_ERROR_STREAM_CREATION, "push stream opened by a client");
+            stream->handle_input = discard_handle_input;
+            return;
+        }
+        /* a client has not allowed any push, the stream is stopped like any other of unknown type */
+        /* fall through */
     default:
         quicly_request_stop(stream->quic, H2O_HTTP3_ERROR_STREAM_CREATION);
         stream->handle_input = discard_handle_input;
@@ -1439,6 +1454,8 @@ int h2o_http3_handle_settings_frame(h2o_http3_conn_t *conn, const uint8_t *paylo
     const uint8_t *src = payload, *src_end = src + length;
     uint32_t header_table_size = 0;
     uint64_t blocked_streams = 0;
+    uint64_t seen[H2O_HTTP3_SETTINGS_REMEMBERED];
+    size_t num_seen = 0;
 
     assert(!h2o_http3_has_received_settings(conn));
 
@@ -1449,6 +1466,15 @@ int h2o_http3_handle_settings_frame(h2o_http3_conn_t *conn, const uint8_t *paylo
             goto Malformed;
         if ((value = quicly_decodev(&src, src_end)) == UINT64_MAX)
             goto Malformed;
+        /* an identifier that comes twice is refused, whatever the value (RFC 9114 7.2.4: a receiver MAY) */
+        for (size_t i = 0; i != num_seen; ++i) {
+            if (seen[i] == id) {
+                *err_desc = "SETTINGS frame has an identifier twice";
+                return H2O_HTTP3_ERROR_SETTINGS;
+            }
+        }
+        if (num_seen < H2O_HTTP3_SETTINGS_REMEMBERED)
+            seen[num_seen++] = id;
         switch (id) {
         case H2O_HTTP3_SETTINGS_MAX_FIELD_SECTION_SIZE:
             conn->peer_settings.max_field_section_size = value;
@@ -1460,6 +1486,13 @@ int h2o_http3_handle_settings_frame(h2o_http3_conn_t *conn, const uint8_t *paylo
         case H2O_HTTP3_SETTINGS_QPACK_BLOCKED_STREAMS:
             blocked_streams = value;
             break;
+        case H2O_HTTP3_SETTINGS_RESERVED_HTTP2_0:
+        case H2O_HTTP3_SETTINGS_RESERVED_HTTP2_2:
+        case H2O_HTTP3_SETTINGS_RESERVED_HTTP2_3:
+        case H2O_HTTP3_SETTINGS_RESERVED_HTTP2_4:
+        case H2O_HTTP3_SETTINGS_RESERVED_HTTP2_5:
+            *err_desc = "SETTINGS frame has an identifier of HTTP/2";
+            return H2O_HTTP3_ERROR_SETTINGS;
         case H2O_HTTP3_SETTINGS_H3_DATAGRAM:
         case H2O_HTTP3_SETTINGS_H3_DATAGRAM_DRAFT03:
             switch (value) {
