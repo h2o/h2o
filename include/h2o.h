@@ -499,6 +499,20 @@ struct st_h2o_globalconf_t {
          * maximum number of HTTP3 streaming requests (per connection) to be handled simultaneously internally.
          */
         size_t max_concurrent_streaming_requests_per_connection;
+        /**
+         * a boolean indicating if WebTransport (draft-ietf-webtrans-http3-02) is offered in the SETTINGS (default false); the handler
+         * that takes the sessions is the application's (see h2o_http3_webtransport_accept)
+         */
+        uint8_t webtransport : 1;
+        /**
+         * number of unidirectional streams a client may open (default H2O_HTTP3_DEFAULT_MAX_STREAMS_UNI): three are the control and QPACK
+         * streams, the rest are for the unidirectional streams of WebTransport sessions
+         */
+        uint32_t max_streams_uni;
+        /**
+         * number of WebTransport sessions of one connection (default H2O_HTTP3_DEFAULT_WEBTRANSPORT_MAX_SESSIONS)
+         */
+        uint32_t webtransport_max_sessions;
     } http3;
 
     struct {
