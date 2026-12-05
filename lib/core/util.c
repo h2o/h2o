@@ -801,18 +801,24 @@ h2o_iovec_t h2o_build_destination(h2o_req_t *req, const char *prefix, size_t pre
 
 size_t stringify_duration(char *buf, int64_t usec)
 {
-    int64_t msec = usec / 1000;
-    usec -= msec * 1000;
+    const char *sign = "";
+    uint64_t abs_usec = (uint64_t)usec; /* negated as unsigned, so that INT64_MIN is handled too */
+    if (usec < 0) {
+        sign = "-";
+        abs_usec = -abs_usec;
+    }
+    uint64_t msec = abs_usec / 1000;
+    int frac = (int)(abs_usec % 1000);
     char *pos = buf;
-    pos += sprintf(pos, "dur=%" PRId64, msec);
-    if (usec != 0) {
+    pos += sprintf(pos, "dur=%s%" PRIu64, sign, msec);
+    if (frac != 0) {
         *pos++ = '.';
         int denom;
         for (denom = 100; denom != 0; denom /= 10) {
-            int d = (int)usec / denom;
+            int d = frac / denom;
             *pos++ = '0' + d;
-            usec -= d * denom;
-            if (usec == 0)
+            frac -= d * denom;
+            if (frac == 0)
                 break;
         }
     }
