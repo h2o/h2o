@@ -963,6 +963,10 @@ void on_stream_destroy(quicly_stream_t *qs, quicly_error_t err)
 
     free(stream);
 
+    /* a stream that WebTransport opens (a server-initiated or a unidirectional one) is not in the group of the streams that carry
+     * requests, so the count below does not stand for it */
+    if (quicly_stream_is_unidirectional(qs->stream_id) || !quicly_stream_is_client_initiated(qs->stream_id))
+        return;
     uint32_t num_req_streams_incl_self = quicly_num_streams_by_group(conn->h3.super.quic, 0, 0);
     assert(num_req_streams_incl_self > 0 &&
            "during the invocation of the destroy callback, stream count should include the number of the stream being destroyed");
