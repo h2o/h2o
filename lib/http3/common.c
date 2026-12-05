@@ -57,6 +57,10 @@ struct st_h2o_http3_ingress_unistream_t {
      */
     uint64_t *bytes_received;
     /**
+     * what the server gave for a stream of a WebTransport session, NULL for any other stream
+     */
+    void *wt_data;
+    /**
      * A callback that passes unparsed input to be handled. `src` is set to NULL when receiving a reset.
      */
     void (*handle_input)(h2o_http3_conn_t *conn, struct st_h2o_http3_ingress_unistream_t *stream, const uint8_t **src,
@@ -287,6 +291,8 @@ static inline const h2o_http3_conn_callbacks_t *get_callbacks(h2o_http3_conn_t *
 static void ingress_unistream_on_destroy(quicly_stream_t *qs, quicly_error_t err)
 {
     struct st_h2o_http3_ingress_unistream_t *stream = qs->data;
+    if (stream->wt_data != NULL)
+        (*(h2o_http3_conn_t **)quicly_get_data(qs->conn))->webtransport_uni->dispose(stream->wt_data);
     h2o_buffer_dispose(&stream->recvbuf);
     free(stream);
 }
@@ -400,6 +406,17 @@ static void discard_handle_input(h2o_http3_conn_t *conn, struct st_h2o_http3_ing
     *src = src_end;
 }
 
+static void webtransport_handle_input(h2o_http3_conn_t *conn, struct st_h2o_http3_ingress_unistream_t *stream, const uint8_t **src,
+                                      const uint8_t *src_end, int is_eos)
+{
+    if (src == NULL) {
+        conn->webtransport_uni->reset(stream->wt_data, stream->quic->recvstate.app_error_code);
+        return;
+    }
+    conn->webtransport_uni->input(stream->wt_data, h2o_iovec_init(*src, src_end - *src), is_eos);
+    *src = src_end;
+}
+
 static void unknown_type_handle_input(h2o_http3_conn_t *conn, struct st_h2o_http3_ingress_unistream_t *stream, const uint8_t **src,
                                       const uint8_t *src_end, int is_eos)
 {
@@ -410,12 +427,29 @@ static void unknown_type_handle_input(h2o_http3_conn_t *conn, struct st_h2o_http
         return;
 
     /* read the type, or just return if incomplete */
-    const uint8_t *p = *src;
+    const uint8_t *p = *src, *type_start = *src;
     if ((type = quicly_decodev(&p, src_end)) == UINT64_MAX)
         return;
     *src = p;
 
     switch (type) {
+    case H2O_HTTP3_STREAM_TYPE_WEBTRANSPORT: {
+        uint64_t session_id;
+        if (quicly_is_client(conn->super.quic) || !conn->webtransport_enabled || conn->webtransport_uni == NULL)
+            goto Unknown;
+        /* the type and the session id are read together: until the id is complete nothing is consumed */
+        if ((session_id = quicly_decodev(&p, src_end)) == UINT64_MAX) {
+            *src = type_start;
+            return;
+        }
+        *src = p;
+        if ((stream->wt_data = conn->webtransport_uni->open(conn, stream->quic, session_id)) == NULL) {
+            quicly_request_stop(stream->quic, H2O_HTTP3_ERROR_STREAM_CREATION);
+            stream->handle_input = discard_handle_input;
+        } else {
+            stream->handle_input = webtransport_handle_input;
+        }
+    } break;
     case H2O_HTTP3_STREAM_TYPE_CONTROL:
         if (conn->_control_streams.ingress.control != NULL)
             goto Duplicate;
@@ -438,6 +472,7 @@ static void unknown_type_handle_input(h2o_http3_conn_t *conn, struct st_h2o_http
         stream->handle_input = qpack_decoder_stream_handle_input;
         break;
     default:
+    Unknown:
         quicly_request_stop(stream->quic, H2O_HTTP3_ERROR_STREAM_CREATION);
         stream->handle_input = discard_handle_input;
         break;
@@ -508,6 +543,7 @@ void h2o_http3_on_create_unidirectional_stream(quicly_stream_t *qs)
         stream->quic = qs;
         h2o_buffer_init(&stream->recvbuf, &h2o_socket_buffer_prototype);
         stream->bytes_received = NULL;
+        stream->wt_data = NULL;
         stream->handle_input = unknown_type_handle_input;
     }
 }
@@ -1334,6 +1370,11 @@ static size_t build_firstflight(h2o_http3_conn_t *conn, uint8_t *bytebuf, size_t
         }
         ptls_buffer_push_quicint(&buf, H2O_HTTP3_SETTINGS_ENABLE_CONNECT_PROTOCOL);
         ptls_buffer_push_quicint(&buf, 1);
+        if (conn->webtransport_enabled && qctx->transport_params.max_datagram_frame_size != 0) {
+            /* WebTransport needs H3_DATAGRAM (draft-ietf-webtrans-http3-02 3.1), so it is offered only with datagrams */
+            ptls_buffer_push_quicint(&buf, H2O_HTTP3_SETTINGS_ENABLE_WEBTRANSPORT);
+            ptls_buffer_push_quicint(&buf, 1);
+        }
     });
 
     assert(!buf.is_allocated);
@@ -1357,7 +1398,7 @@ quicly_error_t h2o_http3_setup(h2o_http3_conn_t *conn, quicly_conn_t *quic)
     conn->qpack.dec = h2o_qpack_create_decoder(conn->qpack.ctx->decoder_table_capacity, calc_max_blocked_streams(conn));
 
     { /* open control streams, send SETTINGS */
-        uint8_t firstflight[32];
+        uint8_t firstflight[48];
         size_t firstflight_len = build_firstflight(conn, firstflight, sizeof(firstflight));
         if ((ret = open_egress_unistream(conn, &conn->_control_streams.egress.control, &conn->stats.bytes_sent.control_stream,
                                          h2o_iovec_init(firstflight, firstflight_len))) != 0)
@@ -1475,10 +1516,21 @@ int h2o_http3_handle_settings_frame(h2o_http3_conn_t *conn, const uint8_t *paylo
                 goto Malformed;
             }
             break;
+        case H2O_HTTP3_SETTINGS_ENABLE_WEBTRANSPORT:
+            /* a value other than 0 and 1 is H3_SETTINGS_ERROR (draft-ietf-webtrans-http3-02 3.1) */
+            if (value > 1) {
+                *err_desc = "ENABLE_WEBTRANSPORT is neither 0 nor 1";
+                return H2O_HTTP3_ERROR_SETTINGS;
+            }
+            conn->peer_settings.webtransport = (unsigned)value;
+            break;
         default:
             break;
         }
     }
+    /* WebTransport rides on H3_DATAGRAM; a peer that offers one without the other has not offered WebTransport */
+    if (!conn->peer_settings.h3_datagram)
+        conn->peer_settings.webtransport = 0;
 
     conn->qpack.enc = h2o_qpack_create_encoder(header_table_size, blocked_streams);
     return 0;

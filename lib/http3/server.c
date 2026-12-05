@@ -166,6 +166,15 @@ struct st_h2o_http3_server_conn_t {
      */
     uint32_t num_streams_tunnelling;
     /**
+     * number of WebTransport sessions
+     */
+    uint32_t num_wt_sessions;
+    /**
+     * set while h2o_http3_webtransport_stream_open opens a QUIC stream: the session it is for, and then the stream made for it
+     */
+    h2o_http3_webtransport_session_t *wt_opening;
+    h2o_http3_webtransport_stream_t *wt_opened;
+    /**
      * aggregate of request stream statistics
      */
     struct {
@@ -293,6 +302,14 @@ struct st_h2o_http3_server_stream_t {
      */
     uint64_t datagram_flow_id;
     /**
+     * the WebTransport session this CONNECT stream carries, or NULL (see h2o_http3_webtransport_accept)
+     */
+    h2o_http3_webtransport_session_t *wt_session;
+    /**
+     * non-NULL when the stream is a stream of a WebTransport session: it began with 0x41 and the session id (see wt_stream_start)
+     */
+    h2o_http3_webtransport_stream_t *wt_stream;
+    /**
      * per-stream statistics
      */
     struct {
@@ -312,6 +329,9 @@ static void initiate_graceful_shutdown(h2o_conn_t *_conn);
 static void close_idle_connection(h2o_conn_t *_conn);
 static void on_stream_destroy(quicly_stream_t *qs, quicly_error_t err);
 static void record_stream_stats(struct st_h2o_http3_server_stream_t *stream);
+static void wt_session_abort_streams(h2o_http3_webtransport_session_t *session);
+static void wt_stream_on_destroy(struct st_h2o_http3_server_stream_t *stream);
+static void wt_stream_after_input(struct st_h2o_http3_server_stream_t *stream);
 static quicly_error_t handle_input_post_trailers(struct st_h2o_http3_server_stream_t *stream, const uint8_t **src,
                                                  const uint8_t *src_end, int in_generator, const char **err_desc);
 static quicly_error_t handle_input_expect_data(struct st_h2o_http3_server_stream_t *stream, const uint8_t **src,
@@ -523,6 +543,10 @@ static void pre_dispose_request(struct st_h2o_http3_server_stream_t *stream)
 
     if (stream->req.is_tunnel_req)
         --get_conn(stream)->num_streams_tunnelling;
+
+    /* the streams of a WebTransport session go with the request; the session object is freed when the stream is destroyed */
+    if (stream->wt_session != NULL)
+        wt_session_abort_streams(stream->wt_session);
 }
 
 static void set_state(struct st_h2o_http3_server_stream_t *stream, enum h2o_http3_server_stream_state state, int in_generator)
@@ -903,6 +927,9 @@ void on_stream_destroy(quicly_stream_t *qs, quicly_error_t err)
     struct st_h2o_http3_server_stream_t *stream = qs->data;
     struct st_h2o_http3_server_conn_t *conn = get_conn(stream);
 
+    if (stream->wt_stream != NULL)
+        wt_stream_on_destroy(stream);
+
     /* Unless the stream is closed as part of connection teardown, it is already in CLOSE_WAIT when destroyed; state cleanup has
      * already been performed. In contrast, when the QUIC connection is closed, streams can be destroyed in any state. In that case,
      * consistency within the connection itself does not always need to be preserved, as the connection is being discarded; however,
@@ -928,8 +955,18 @@ void on_stream_destroy(quicly_stream_t *qs, quicly_error_t err)
     /* in case the stream is destroyed before the buffer is fully consumed */
     h2o_buffer_dispose(&stream->recvbuf.buf);
 
+    if (stream->wt_session != NULL) {
+        h2o_buffer_dispose(&stream->wt_session->_capsules);
+        free(stream->wt_session);
+        --conn->num_wt_sessions;
+    }
+
     free(stream);
 
+    /* a stream that WebTransport opens (a server-initiated or a unidirectional one) is not in the group of the streams that carry
+     * requests, so the count below does not stand for it */
+    if (quicly_stream_is_unidirectional(qs->stream_id) || !quicly_stream_is_client_initiated(qs->stream_id))
+        return;
     uint32_t num_req_streams_incl_self = quicly_num_streams_by_group(conn->h3.super.quic, 0, 0);
     assert(num_req_streams_incl_self > 0 &&
            "during the invocation of the destroy callback, stream count should include the number of the stream being destroyed");
@@ -1164,6 +1201,11 @@ static void handle_buffered_input(struct st_h2o_http3_server_stream_t *stream, i
             if (stream->read_blocked || stream->qpack_blocked_ref != 0)
                 return;
         }
+    }
+
+    if (stream->wt_stream != NULL) {
+        wt_stream_after_input(stream);
+        return;
     }
 
     if (quicly_recvstate_transfer_complete(&stream->quic->recvstate)) {
@@ -1497,6 +1539,478 @@ static int handle_input_expect_headers_process_connect(struct st_h2o_http3_serve
     return handle_input_expect_headers_process_request_immediately(stream, err_desc);
 }
 
+/* --- WebTransport (draft-ietf-webtrans-http3-02): sessions, their streams and datagrams --- */
+
+uint64_t h2o_http3_webtransport_error_to_h3(uint32_t error_code)
+{
+    uint64_t n = error_code > H2O_HTTP3_WEBTRANSPORT_ERROR_APP_MAX ? H2O_HTTP3_WEBTRANSPORT_ERROR_APP_MAX : error_code;
+    return H2O_HTTP3_WEBTRANSPORT_ERROR_FIRST + n + n / H2O_HTTP3_WEBTRANSPORT_ERROR_STEP;
+}
+
+uint32_t h2o_http3_webtransport_error_from_h3(uint64_t h3_error_code)
+{
+    if (h3_error_code < H2O_HTTP3_WEBTRANSPORT_ERROR_FIRST || h3_error_code > H2O_HTTP3_WEBTRANSPORT_ERROR_LAST)
+        return UINT32_MAX;
+    if ((h3_error_code - H2O_HTTP3_WEBTRANSPORT_ERROR_RESERVED_BASE) % H2O_HTTP3_WEBTRANSPORT_ERROR_RESERVED_STEP == 0)
+        return UINT32_MAX;
+    uint64_t shifted = h3_error_code - H2O_HTTP3_WEBTRANSPORT_ERROR_FIRST;
+    return (uint32_t)(shifted - shifted / H2O_HTTP3_WEBTRANSPORT_ERROR_RESERVED_STEP);
+}
+
+size_t h2o_http3_webtransport_encode_close(uint8_t *dst, uint32_t code, h2o_iovec_t message)
+{
+    size_t len = message.len > H2O_HTTP3_WEBTRANSPORT_CLOSE_MESSAGE_MAX ? H2O_HTTP3_WEBTRANSPORT_CLOSE_MESSAGE_MAX : message.len;
+    uint8_t *p = quicly_encodev(dst, H2O_HTTP3_WEBTRANSPORT_CAPSULE_CLOSE);
+    p = quicly_encodev(p, 4 + len);
+    *p++ = (uint8_t)(code >> 24);
+    *p++ = (uint8_t)(code >> 16);
+    *p++ = (uint8_t)(code >> 8);
+    *p++ = (uint8_t)code;
+    memcpy(p, message.base, len);
+    return p + len - dst;
+}
+
+static int wt_can_reset(quicly_stream_t *qs)
+{
+    return quicly_stream_has_send_side(0, qs->stream_id) && quicly_sendstate_eos_type(&qs->sendstate) != QUICLY_SENDSTATE_EOS_TYPE_RESET &&
+           !quicly_sendstate_transfer_complete(&qs->sendstate);
+}
+
+/**
+ * the session is over for the stream: the application is told nothing more, QUIC ends the stream in both directions
+ */
+static void wt_stream_abort(h2o_http3_webtransport_stream_t *ws, uint64_t h3_error_code)
+{
+    quicly_stream_t *qs = ws->_quic;
+
+    ws->session = NULL;
+    if (h2o_linklist_is_linked(&ws->_link))
+        h2o_linklist_unlink(&ws->_link);
+    if (wt_can_reset(qs))
+        quicly_reset_stream(qs, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(h3_error_code));
+    if (quicly_stream_has_receive_side(0, qs->stream_id) && qs->recvstate.app_error_code == UINT64_MAX &&
+        !quicly_recvstate_transfer_complete(&qs->recvstate))
+        quicly_request_stop(qs, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(h3_error_code));
+}
+
+/**
+ * every stream of the session is reset and detached; nothing is scheduled (the caller may be inside the teardown of the connection)
+ */
+static void wt_session_abort_streams(h2o_http3_webtransport_session_t *session)
+{
+    session->_closed = 1;
+    if (h2o_timer_is_linked(&session->_kick))
+        h2o_timer_unlink(&session->_kick);
+    while (!h2o_linklist_is_empty(&session->_streams)) {
+        h2o_http3_webtransport_stream_t *ws =
+            H2O_STRUCT_FROM_MEMBER(h2o_http3_webtransport_stream_t, _link, session->_streams.next);
+        wt_stream_abort(ws, h2o_http3_webtransport_error_to_h3(0));
+    }
+}
+
+void h2o_http3_webtransport_shutdown(h2o_http3_webtransport_session_t *session)
+{
+    if (session->_closed)
+        return;
+    wt_session_abort_streams(session);
+    h2o_quic_schedule_timer(&get_conn(H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, req, session->req))->h3.super);
+}
+
+static void wt_session_datagram_write(h2o_req_t *req, h2o_iovec_t *datagrams, size_t num_datagrams)
+{
+    h2o_http3_webtransport_session_t *session = req->write_req.ctx;
+
+    if (session->_closed || session->callbacks->on_datagram == NULL)
+        return;
+    for (size_t i = 0; i != num_datagrams; ++i)
+        session->callbacks->on_datagram(session, datagrams[i]);
+}
+
+/**
+ * the bytes of the CONNECT stream are capsules (RFC 9297); the one that this layer reads is CLOSE_WEBTRANSPORT_SESSION, the others
+ * are skipped. The client ends the session with that capsule or by ending the stream: every stream is reset, the request is given
+ * back to the protocol layer, and then the application is told, so that it can end the response (which may dispose the request).
+ * Returns non-zero when the stream is to be reset.
+ */
+static int wt_session_write_req(void *_session, int is_end_stream)
+{
+    h2o_http3_webtransport_session_t *session = _session;
+    h2o_req_t *req = session->req;
+    uint8_t message[H2O_HTTP3_WEBTRANSPORT_CLOSE_MESSAGE_MAX];
+    size_t message_len = 0;
+    uint32_t code = 0;
+    int ended = 0;
+
+    if (req->entity.len != 0)
+        h2o_buffer_append(&session->_capsules, req->entity.base, req->entity.len);
+    const uint8_t *start = (const uint8_t *)session->_capsules->bytes, *src = start, *end = start + session->_capsules->size;
+    while (src != end && !ended) {
+        const uint8_t *p = src;
+        uint64_t type, len;
+        if ((type = quicly_decodev(&p, end)) == UINT64_MAX || (len = quicly_decodev(&p, end)) == UINT64_MAX)
+            break; /* incomplete */
+        if (len > H2O_HTTP3_WEBTRANSPORT_CAPSULE_MAX)
+            return 1;
+        if ((uint64_t)(end - p) < len)
+            break; /* incomplete */
+        if (type == H2O_HTTP3_WEBTRANSPORT_CAPSULE_CLOSE) {
+            if (len < 4)
+                return 1;
+            code = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+            message_len = len - 4;
+            memcpy(message, p + 4, message_len);
+            ended = 1;
+        }
+        src = p + len;
+    }
+    h2o_buffer_consume(&session->_capsules, src - start);
+    if (is_end_stream)
+        ended = 1;
+    if (ended && !session->_closed)
+        wt_session_abort_streams(session);
+    else
+        ended = 0;
+    req->proceed_req(req, NULL);
+    if (ended)
+        session->callbacks->on_close(session, code, h2o_iovec_init(message, message_len));
+    return 0;
+}
+
+static void wt_session_kick(h2o_timer_t *timer)
+{
+    h2o_http3_webtransport_session_t *session = H2O_STRUCT_FROM_MEMBER(h2o_http3_webtransport_session_t, _kick, timer);
+
+    if (!session->_closed && session->req->proceed_req != NULL)
+        session->req->proceed_req(session->req, NULL);
+}
+
+h2o_http3_webtransport_session_t *h2o_http3_webtransport_accept(h2o_req_t *req, const h2o_http3_webtransport_callbacks_t *callbacks,
+                                                               void *data)
+{
+    if (req->version != 0x0300 || !h2o_lcstris(req->upgrade.base, req->upgrade.len, H2O_STRLIT("webtransport")))
+        return NULL;
+    struct st_h2o_http3_server_stream_t *stream = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, req, req);
+    struct st_h2o_http3_server_conn_t *conn = get_conn(stream);
+
+    if (!conn->h3.webtransport_enabled || !h2o_http3_has_received_settings(&conn->h3) || !conn->h3.peer_settings.webtransport ||
+        !conn->h3.peer_settings.h3_datagram || stream->datagram_flow_id == UINT64_MAX || stream->wt_session != NULL ||
+        conn->num_wt_sessions >= conn->super.ctx->globalconf->http3.webtransport_max_sessions)
+        return NULL;
+
+    h2o_http3_webtransport_session_t *session = h2o_mem_alloc(sizeof(*session));
+    *session = (h2o_http3_webtransport_session_t){.req = req, .id = stream->quic->stream_id, .callbacks = callbacks, .data = data};
+    h2o_linklist_init_anchor(&session->_streams);
+    h2o_buffer_init(&session->_capsules, &h2o_socket_buffer_prototype);
+    stream->wt_session = session;
+    ++conn->num_wt_sessions;
+    req->write_req.cb = wt_session_write_req;
+    req->write_req.ctx = session;
+    req->forward_datagram.write_ = wt_session_datagram_write;
+    /* the protocol layer delivers nothing of the CONNECT stream until the handler has taken what it holds and called proceed_req;
+     * that is done on the next turn of the loop, as the request is still being dispatched here */
+    if (req->entity.len != 0)
+        h2o_buffer_append(&session->_capsules, req->entity.base, req->entity.len);
+    session->_kick = (h2o_timer_t){.cb = wt_session_kick};
+    h2o_timer_link(conn->super.ctx->loop, 0, &session->_kick);
+    return session;
+}
+
+int h2o_http3_webtransport_datagram_send(h2o_http3_webtransport_session_t *session, h2o_iovec_t payload)
+{
+    if (session->_closed || session->req->forward_datagram.read_ == NULL)
+        return -1;
+    if (payload.len > h2o_http3_webtransport_datagram_size_max(session))
+        return -2;
+    session->req->forward_datagram.read_(session->req, &payload, 1);
+    return 0;
+}
+
+size_t h2o_http3_webtransport_datagram_size_max(h2o_http3_webtransport_session_t *session)
+{
+    struct st_h2o_http3_server_stream_t *stream = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, req, session->req);
+    const quicly_transport_parameters_t *tp = quicly_get_remote_transport_parameters(get_conn(stream)->h3.super.quic);
+    /* the flow id (quarter stream id) is in front of the payload */
+    size_t overhead = quicly_encodev_capacity(session->id / 4);
+    return tp->max_datagram_frame_size > overhead ? tp->max_datagram_frame_size - overhead : 0;
+}
+
+int h2o_http3_webtransport_stream_write(h2o_http3_webtransport_stream_t *ws, const void *bytes, size_t len, int is_fin)
+{
+    quicly_stream_t *qs = ws->_quic;
+
+    if (ws->session == NULL || ws->_fin_written || !wt_can_reset(qs))
+        return -1;
+    if (len != 0) {
+        h2o_buffer_append(&ws->_sendbuf, bytes, len);
+        ws->_written += len;
+    }
+    if (is_fin) {
+        ws->_fin_written = 1;
+        quicly_sendstate_shutdown(&qs->sendstate, ws->_written);
+    }
+    quicly_stream_sync_sendbuf(qs, 1);
+    h2o_quic_schedule_timer(&(*(h2o_http3_conn_t **)quicly_get_data(qs->conn))->super);
+    return 0;
+}
+
+size_t h2o_http3_webtransport_stream_buffered(h2o_http3_webtransport_stream_t *ws)
+{
+    return ws->_sendbuf->size;
+}
+
+void h2o_http3_webtransport_stream_reset(h2o_http3_webtransport_stream_t *ws, uint32_t error_code)
+{
+    if (ws->session == NULL)
+        return;
+    wt_stream_abort(ws, h2o_http3_webtransport_error_to_h3(error_code));
+    h2o_quic_schedule_timer(&(*(h2o_http3_conn_t **)quicly_get_data(ws->_quic->conn))->super);
+}
+
+static void wt_stream_dispose(h2o_http3_webtransport_stream_t *ws)
+{
+    if (ws->_callbacks->on_stream_dispose != NULL)
+        ws->_callbacks->on_stream_dispose(ws);
+    if (h2o_linklist_is_linked(&ws->_link))
+        h2o_linklist_unlink(&ws->_link);
+    h2o_buffer_dispose(&ws->_sendbuf);
+    free(ws);
+}
+
+static void wt_stream_on_destroy(struct st_h2o_http3_server_stream_t *stream)
+{
+    wt_stream_dispose(stream->wt_stream);
+    stream->wt_stream = NULL;
+}
+
+int h2o_http3_webtransport_stream_is_bidirectional(h2o_http3_webtransport_stream_t *ws)
+{
+    return !quicly_stream_is_unidirectional(ws->_quic->stream_id);
+}
+
+int h2o_http3_webtransport_stream_is_local(h2o_http3_webtransport_stream_t *ws)
+{
+    return !quicly_stream_is_client_initiated(ws->_quic->stream_id);
+}
+
+size_t h2o_http3_webtransport_session_count(h2o_req_t *req)
+{
+    if (req->version != 0x0300)
+        return 0;
+    return get_conn(H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, req, req))->num_wt_sessions;
+}
+
+static void wt_on_send_shift(quicly_stream_t *qs, size_t delta)
+{
+    struct st_h2o_http3_server_stream_t *stream = qs->data;
+    h2o_buffer_consume(&stream->wt_stream->_sendbuf, delta);
+}
+
+static void wt_on_send_emit(quicly_stream_t *qs, size_t off, void *dst, size_t *len, int *wrote_all)
+{
+    struct st_h2o_http3_server_stream_t *stream = qs->data;
+    h2o_buffer_t *buf = stream->wt_stream->_sendbuf;
+
+    if (*len >= buf->size - off) {
+        *len = buf->size - off;
+        *wrote_all = 1;
+    } else {
+        *wrote_all = 0;
+    }
+    memcpy(dst, buf->bytes + off, *len);
+}
+
+static void wt_on_send_stop(quicly_stream_t *qs, quicly_error_t err)
+{
+    struct st_h2o_http3_server_stream_t *stream = qs->data;
+    h2o_http3_webtransport_stream_t *ws = stream->wt_stream;
+
+    if (ws->session != NULL && ws->_callbacks->on_stream_stop != NULL)
+        ws->_callbacks->on_stream_stop(ws, h2o_http3_webtransport_error_from_h3(QUICLY_ERROR_GET_ERROR_CODE(err)));
+    /* the peer does not read what we send: end our side (the callback may have done it) */
+    if (wt_can_reset(qs))
+        quicly_reset_stream(qs, err);
+}
+
+static void wt_on_receive_reset(quicly_stream_t *qs, quicly_error_t err)
+{
+    struct st_h2o_http3_server_stream_t *stream = qs->data;
+    h2o_http3_webtransport_stream_t *ws = stream->wt_stream;
+
+    if (ws->session != NULL && ws->_callbacks->on_stream_reset != NULL)
+        ws->_callbacks->on_stream_reset(ws, h2o_http3_webtransport_error_from_h3(QUICLY_ERROR_GET_ERROR_CODE(err)));
+}
+
+static void wt_on_receive(quicly_stream_t *qs, size_t off, const void *input, size_t len)
+{
+    struct st_h2o_http3_server_stream_t *stream = qs->data;
+
+    h2o_http3_update_recvbuf(&stream->recvbuf.buf, off, input, len);
+    handle_buffered_input(stream, 0);
+}
+
+static quicly_error_t handle_input_webtransport(struct st_h2o_http3_server_stream_t *stream, const uint8_t **src,
+                                                const uint8_t *src_end, int in_generator, const char **err_desc)
+{
+    h2o_http3_webtransport_stream_t *ws = stream->wt_stream;
+
+    if (ws->session != NULL && src_end != *src)
+        ws->_callbacks->on_stream_receive(ws, h2o_iovec_init(*src, src_end - *src), 0);
+    *src = src_end;
+    return 0;
+}
+
+/**
+ * called by handle_buffered_input of a stream of a session when the bytes have been taken: tells the end of the stream, once
+ */
+static void wt_stream_after_input(struct st_h2o_http3_server_stream_t *stream)
+{
+    h2o_http3_webtransport_stream_t *ws = stream->wt_stream;
+
+    if (!ws->_fin_delivered && quicly_recvstate_transfer_complete(&stream->quic->recvstate) && stream->recvbuf.buf->size == 0) {
+        ws->_fin_delivered = 1;
+        if (ws->session != NULL)
+            ws->_callbacks->on_stream_receive(ws, h2o_iovec_init(NULL, 0), 1);
+    }
+}
+
+static const quicly_stream_callbacks_t wt_quic_callbacks = {on_stream_destroy, wt_on_send_shift, wt_on_send_emit,
+                                                            wt_on_send_stop,   wt_on_receive,    wt_on_receive_reset};
+
+/**
+ * the session of the id: the CONNECT stream that was taken by h2o_http3_webtransport_accept; NULL when there is none (a stream that
+ * comes first, or after the session has ended, is refused), or the id is not one of a client bidirectional stream
+ */
+static h2o_http3_webtransport_session_t *wt_session_find(struct st_h2o_http3_server_conn_t *conn, uint64_t session_id)
+{
+    if (session_id % 4 != 0)
+        return NULL;
+    quicly_stream_t *connect_stream = quicly_get_stream(conn->h3.super.quic, session_id);
+    h2o_http3_webtransport_session_t *session =
+        connect_stream != NULL ? ((struct st_h2o_http3_server_stream_t *)connect_stream->data)->wt_session : NULL;
+    return session != NULL && !session->_closed ? session : NULL;
+}
+
+/**
+ * a request stream object becomes a stream of the session: the quicly callbacks are replaced, the scheduler, the counters and the
+ * teardown of the connection need no second kind of stream
+ */
+static h2o_http3_webtransport_stream_t *wt_stream_attach(struct st_h2o_http3_server_stream_t *stream,
+                                                         h2o_http3_webtransport_session_t *session)
+{
+    h2o_http3_webtransport_stream_t *ws = h2o_mem_alloc(sizeof(*ws));
+    *ws = (h2o_http3_webtransport_stream_t){
+        .session = session, ._callbacks = session->callbacks, ._quic = stream->quic, ._owner = stream};
+    h2o_buffer_init(&ws->_sendbuf, &h2o_socket_buffer_prototype);
+    h2o_linklist_insert(&session->_streams, &ws->_link);
+    stream->wt_stream = ws;
+    stream->recvbuf.handle_input = handle_input_webtransport;
+    stream->quic->callbacks = &wt_quic_callbacks;
+    set_state(stream, H2O_HTTP3_SERVER_STREAM_STATE_SEND_BODY, 0);
+    return ws;
+}
+
+/**
+ * A client stream that began with the signal value 0x41 and the session id: it is a stream of a session, or it is refused.
+ * Returns 0, or an error of the connection.
+ */
+static quicly_error_t wt_stream_start(struct st_h2o_http3_server_stream_t *stream, uint64_t session_id, const char **err_desc)
+{
+    struct st_h2o_http3_server_conn_t *conn = get_conn(stream);
+
+    /* the session is the id of a bidirectional stream of the client (RFC 9114 5.2: H3_ID_ERROR) */
+    if (session_id % 4 != 0) {
+        *err_desc = "WebTransport stream with an id that is not of a client bidirectional stream";
+        return H2O_HTTP3_ERROR_ID;
+    }
+
+    h2o_http3_webtransport_session_t *session = wt_session_find(conn, session_id);
+    if (session == NULL) {
+        quicly_reset_stream(stream->quic,
+                            QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(H2O_HTTP3_WEBTRANSPORT_ERROR_BUFFERED_STREAM_REJECTED));
+        quicly_request_stop(stream->quic,
+                            QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(H2O_HTTP3_WEBTRANSPORT_ERROR_BUFFERED_STREAM_REJECTED));
+        set_state(stream, H2O_HTTP3_SERVER_STREAM_STATE_CLOSE_WAIT, 0);
+        return 0;
+    }
+
+    h2o_http3_webtransport_stream_t *ws = wt_stream_attach(stream, session);
+    quicly_stream_set_receive_window(stream->quic, conn->super.ctx->globalconf->http3.active_stream_window_size);
+    session->callbacks->on_stream_open(session, ws);
+    return 0;
+}
+
+h2o_http3_webtransport_stream_t *h2o_http3_webtransport_stream_open(h2o_http3_webtransport_session_t *session, int is_bidirectional)
+{
+    struct st_h2o_http3_server_conn_t *conn =
+        get_conn(H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, req, session->req));
+    quicly_stream_t *qs;
+
+    if (session->_closed)
+        return NULL;
+    conn->wt_opening = session;
+    conn->wt_opened = NULL;
+    quicly_error_t ret = quicly_open_stream(conn->h3.super.quic, &qs, !is_bidirectional);
+    conn->wt_opening = NULL;
+    if (ret != 0)
+        return NULL;
+    h2o_http3_webtransport_stream_t *ws = conn->wt_opened;
+    conn->wt_opened = NULL;
+    assert(ws != NULL);
+
+    /* the signal value and the session id come first */
+    uint8_t head[2 * sizeof(uint64_t)], *p = head;
+    p = quicly_encodev(p, is_bidirectional ? H2O_HTTP3_FRAME_TYPE_WEBTRANSPORT_STREAM : H2O_HTTP3_STREAM_TYPE_WEBTRANSPORT);
+    p = quicly_encodev(p, session->id);
+    h2o_buffer_append(&ws->_sendbuf, head, p - head);
+    ws->_written += p - head;
+    quicly_stream_sync_sendbuf(qs, 1);
+    h2o_quic_schedule_timer(&conn->h3.super);
+    return ws;
+}
+
+/* the unidirectional streams of the client carry no request object: the connection layer reads the type and the session id and
+ * hands the rest to these */
+static void *wt_uni_open(h2o_http3_conn_t *h3, quicly_stream_t *qs, uint64_t session_id)
+{
+    struct st_h2o_http3_server_conn_t *conn = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_conn_t, h3, h3);
+    h2o_http3_webtransport_session_t *session = wt_session_find(conn, session_id);
+
+    if (session == NULL)
+        return NULL;
+    h2o_http3_webtransport_stream_t *ws = h2o_mem_alloc(sizeof(*ws));
+    *ws = (h2o_http3_webtransport_stream_t){.session = session, ._callbacks = session->callbacks, ._quic = qs};
+    h2o_buffer_init(&ws->_sendbuf, &h2o_socket_buffer_prototype);
+    h2o_linklist_insert(&session->_streams, &ws->_link);
+    session->callbacks->on_stream_open(session, ws);
+    return ws;
+}
+
+static void wt_uni_input(void *data, h2o_iovec_t bytes, int is_fin)
+{
+    h2o_http3_webtransport_stream_t *ws = data;
+
+    if (ws->session == NULL || ws->_fin_delivered || (bytes.len == 0 && !is_fin))
+        return;
+    if (is_fin)
+        ws->_fin_delivered = 1;
+    ws->_callbacks->on_stream_receive(ws, bytes, is_fin);
+}
+
+static void wt_uni_reset(void *data, uint64_t error_code)
+{
+    h2o_http3_webtransport_stream_t *ws = data;
+
+    if (ws->session != NULL && ws->_callbacks->on_stream_reset != NULL)
+        ws->_callbacks->on_stream_reset(ws, h2o_http3_webtransport_error_from_h3(error_code));
+}
+
+static void wt_uni_dispose(void *data)
+{
+    wt_stream_dispose(data);
+}
+
+static const struct st_h2o_http3_webtransport_uni_t wt_uni_hooks = {wt_uni_open, wt_uni_input, wt_uni_reset, wt_uni_dispose};
+
 static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_stream_t *stream, const uint8_t **src,
                                                   const uint8_t *src_end, int in_generator, const char **err_desc)
 {
@@ -1514,6 +2028,19 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_str
 
     if (h2o_timeval_is_null(&stream->req.timestamps.request_begin_at))
         stream->req.timestamps.request_begin_at = h2o_gettimeofday(conn->super.ctx->loop);
+
+    /* a bidirectional stream that begins with the signal value 0x41 is a stream of a WebTransport session, not a request: the value
+     * takes the place of the frame type and the session id follows it (draft-ietf-webtrans-http3-02 4.3) */
+    if (conn->h3.webtransport_enabled) {
+        const uint8_t *p = *src;
+        if (quicly_decodev(&p, src_end) == H2O_HTTP3_FRAME_TYPE_WEBTRANSPORT_STREAM) {
+            uint64_t session_id;
+            if ((session_id = quicly_decodev(&p, src_end)) == UINT64_MAX)
+                return H2O_HTTP3_ERROR_INCOMPLETE;
+            *src = p;
+            return wt_stream_start(stream, session_id, err_desc);
+        }
+    }
 
     /* read the HEADERS frame (or a frame that precedes that) */
     const uint8_t *frame_start = *src;
@@ -1979,20 +2506,23 @@ static quicly_error_t stream_open_cb(quicly_stream_open_t *self, quicly_stream_t
     struct st_h2o_http3_server_conn_t *conn =
         H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_conn_t, h3, *quicly_get_data(qs->conn));
 
-    /* log TLS properties when the client opens the first stream, as `st_h2o_http3_server_conn_t` and the server-initiated
-     * unidirectional streams are opened when receiving the 1st packet from the client, not when the handshake is complete */
-    if (quicly_stream_is_client_initiated(qs->stream_id) && !conn->tls_properties_logged) {
-        h2o_probe_log_tls_properties(&conn->super);
-        conn->tls_properties_logged = 1;
-    }
+    /* a stream that h2o_http3_webtransport_stream_open is opening has its own way below */
+    if (conn->wt_opening == NULL) {
+        /* log TLS properties when the client opens the first stream, as `st_h2o_http3_server_conn_t` and the server-initiated
+         * unidirectional streams are opened when receiving the 1st packet from the client, not when the handshake is complete */
+        if (quicly_stream_is_client_initiated(qs->stream_id) && !conn->tls_properties_logged) {
+            h2o_probe_log_tls_properties(&conn->super);
+            conn->tls_properties_logged = 1;
+        }
 
-    /* handling of unidirectional streams is not server-specific */
-    if (quicly_stream_is_unidirectional(qs->stream_id)) {
-        h2o_http3_on_create_unidirectional_stream(qs);
-        return 0;
-    }
+        /* handling of unidirectional streams is not server-specific */
+        if (quicly_stream_is_unidirectional(qs->stream_id)) {
+            h2o_http3_on_create_unidirectional_stream(qs);
+            return 0;
+        }
 
-    assert(quicly_stream_is_client_initiated(qs->stream_id));
+        assert(quicly_stream_is_client_initiated(qs->stream_id));
+    }
 
     /* create new stream and start handling the request */
     struct st_h2o_http3_server_stream_t *stream = h2o_mem_alloc(sizeof(*stream));
@@ -2020,6 +2550,8 @@ static quicly_error_t stream_open_cb(quicly_stream_open_t *self, quicly_stream_t
     stream->qpack_blocked_ever = 0;
     stream->req_streaming_eos_delivered = 0;
     stream->datagram_flow_id = UINT64_MAX;
+    stream->wt_session = NULL;
+    stream->wt_stream = NULL;
     stream->req_body = NULL;
     memset(&stream->stats, 0, sizeof(stream->stats));
 
@@ -2032,6 +2564,9 @@ static quicly_error_t stream_open_cb(quicly_stream_open_t *self, quicly_stream_t
 
     ++*get_state_counter(get_conn(stream), stream->state);
     h2o_conn_set_state(&get_conn(stream)->super, H2O_CONN_STATE_ACTIVE);
+
+    if (conn->wt_opening != NULL)
+        conn->wt_opened = wt_stream_attach(stream, conn->wt_opening);
 
     return 0;
 }
@@ -2197,7 +2732,7 @@ static void scheduler_update_state(struct st_quicly_stream_scheduler_t *sched, q
         new_state = DEACTIVATE;
     }
 
-    if (quicly_stream_is_unidirectional(qs->stream_id)) {
+    if (quicly_stream_is_unidirectional(qs->stream_id) && qs->callbacks != &wt_quic_callbacks) {
         assert(qs->stream_id < sizeof(uint16_t) * 8);
         uint16_t mask = (uint16_t)1 << qs->stream_id;
         switch (new_state) {
@@ -2400,6 +2935,8 @@ h2o_http3_conn_t *h2o_http3_server_accept(h2o_http3_server_ctx_t *ctx, quicly_ad
     memset((char *)conn + sizeof(conn->super), 0, sizeof(*conn) - sizeof(conn->super));
 
     h2o_http3_init_conn(&conn->h3, &ctx->super, h3_callbacks, &ctx->qpack, H2O_MAX_REQLEN);
+    conn->h3.webtransport_enabled = ctx->accept_ctx->ctx->globalconf->http3.webtransport;
+    conn->h3.webtransport_uni = conn->h3.webtransport_enabled ? &wt_uni_hooks : NULL;
     conn->handshake_properties = (ptls_handshake_properties_t){{{{NULL}}}};
     h2o_linklist_init_anchor(&conn->delayed_streams.recv_body_blocked);
     h2o_linklist_init_anchor(&conn->delayed_streams.req_streaming);
@@ -2410,6 +2947,9 @@ h2o_http3_conn_t *h2o_http3_server_accept(h2o_http3_server_ctx_t *ctx, quicly_ad
     memset(&conn->num_streams, 0, sizeof(conn->num_streams));
     conn->num_streams_req_streaming = 0;
     conn->num_streams_tunnelling = 0;
+    conn->num_wt_sessions = 0;
+    conn->wt_opening = NULL;
+    conn->wt_opened = NULL;
     req_scheduler_init(&conn->scheduler.reqs);
     conn->scheduler.uni.active = 0;
     conn->scheduler.uni.conn_blocked = 0;
@@ -2467,7 +3007,7 @@ void h2o_http3_server_amend_quicly_context(h2o_globalconf_t *conf, quicly_contex
 {
     quic->transport_params.max_data =
         conf->http3.active_stream_window_size; /* set to a size that does not block the unblocked request stream */
-    quic->transport_params.max_streams_uni = 10;
+    quic->transport_params.max_streams_uni = conf->http3.max_streams_uni;
     quic->transport_params.max_stream_data.bidi_remote = h2o_http3_calc_min_flow_control_size(H2O_MAX_REQLEN);
     quic->transport_params.max_stream_data.uni = h2o_http3_calc_min_flow_control_size(H2O_MAX_REQLEN);
     quic->transport_params.max_idle_timeout = conf->http3.idle_timeout;
@@ -2567,6 +3107,9 @@ static int64_t foreach_request_per_conn(void *_ctx, quicly_stream_t *qs)
     struct st_h2o_http3_server_stream_t *stream = qs->data;
     assert(stream->quic == qs);
 
+    /* a stream of a WebTransport session is not a request */
+    if (stream->wt_stream != NULL)
+        return 0;
     if (stream->state == H2O_HTTP3_SERVER_STREAM_STATE_CLOSE_WAIT)
         return 0;
     return ctx->cb(&stream->req, ctx->cbdata);
