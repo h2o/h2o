@@ -65,7 +65,8 @@
 #define H2O_HTTP3_SETTINGS_RESERVED_HTTP2_3 3
 #define H2O_HTTP3_SETTINGS_RESERVED_HTTP2_4 4
 #define H2O_HTTP3_SETTINGS_RESERVED_HTTP2_5 5
-/* how many identifiers of one SETTINGS frame are remembered to find a repeated one; the check is a MAY (RFC 9114 7.2.4) */
+/* how many identifiers of one SETTINGS frame are remembered to find a repeated one; the check is a MAY (RFC 9114 7.2.4) and a
+ * repeat of an identifier after the first H2O_HTTP3_SETTINGS_REMEMBERED ones of a frame is not seen */
 #define H2O_HTTP3_SETTINGS_REMEMBERED 16
 
 #define H2O_HTTP3_ERROR_NONE QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x100)

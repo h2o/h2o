@@ -1652,7 +1652,9 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3_server_str
     }
 
     /* a request for an http or https URI MUST carry :authority or Host, and it MUST NOT be empty (RFC 9114 4.3.1); the parser has
-     * moved Host into the authority when :authority is absent */
+     * moved Host into the authority when :authority is absent. The parser maps every scheme but https and masque to http, so a
+     * request of another scheme, for which the RFC allows no authority, is refused as well. A Host that differs from :authority is
+     * not compared: the parser keeps :authority and drops Host, as for HTTP/2 */
     if (!is_connect && stream->req.input.authority.len == 0) {
         shutdown_stream(stream, H2O_HTTP3_ERROR_MESSAGE, H2O_HTTP3_ERROR_MESSAGE, 0, 0);
         return 0;
