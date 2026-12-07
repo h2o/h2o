@@ -2714,6 +2714,9 @@ void h2o_http3_server_amend_quicly_context(h2o_globalconf_t *conf, quicly_contex
     quic->ack_frequency = conf->http3.ack_frequency;
     quic->transport_params.max_datagram_frame_size = 1500; /* accept DATAGRAM frames; let the sender determine MTU, instead of being
                                                             * potentially too restrictive */
+    /* clients establish WebTransport sessions only with servers that advertise reset_stream_at (draft-ietf-webtrans-http3,
+     * section 3.1) */
+    quic->transport_params.reset_stream_at = conf->http3.webtransport;
     quic->stream_open = &on_stream_open;
     quic->stream_scheduler = &scheduler;
     quic->receive_datagram_frame = &on_receive_datagram_frame;
