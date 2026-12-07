@@ -109,6 +109,20 @@ struct st_wtmoq_half_t {
      */
     unsigned recv_fin : 1;
     /**
+     * if the receive side has ended with a reset carrying no Reliable Size (see `on_receive_reset`), which the peer passes on
+     * without sending the bytes it has yet to send
+     */
+    unsigned recv_reset : 1;
+    /**
+     * if the send side has been reset with a RESET_STREAM_AT covering all the bytes made available
+     */
+    unsigned reset_reliably : 1;
+    /**
+     * If the receive side has ended with a reset carrying a Reliable Size, the error of the reset, which the peer passes on after
+     * the bytes received (draft-ietf-quic-reliable-stream-reset); 0 otherwise.
+     */
+    quicly_error_t recv_reliable_reset;
+    /**
      * The WebTransport header to be sent before the bytes of the peer, on a stream that we opened toward the client. Emitted from
      * here; `header_len` is 0 for the other streams.
      */
@@ -336,6 +350,21 @@ static void abort_half(struct st_wtmoq_half_t *half, quicly_error_t err)
 }
 
 /**
+ * Resets the send side with the error of the reliable reset of the peer once everything made available has been acknowledged; used
+ * when the other end does not support RESET_STREAM_AT. This is best effort: an acknowledgement does not guarantee that the bytes
+ * have been delivered to the application at the other end, which may discard them on receiving the RESET_STREAM.
+ */
+static void reset_if_all_shifted(struct st_wtmoq_half_t *half)
+{
+    quicly_stream_t *qs = half->quic;
+
+    if (qs != NULL && quicly_sendstate_is_open(&qs->sendstate) && half->bytes_shifted == half->bytes_available) {
+        quicly_reset_stream(qs, get_peer(half)->recv_reliable_reset);
+        schedule_send(qs);
+    }
+}
+
+/**
  * Called when the peer of `half` has new bytes to be sent or has ended. Updates the send side of `half` accordingly.
  */
 static void sync_send(struct st_wtmoq_half_t *half)
@@ -349,14 +378,36 @@ static void sync_send(struct st_wtmoq_half_t *half)
     /* the header, then the bytes received by the peer */
     uint64_t payload_shifted = half->bytes_shifted > half->header_len ? half->bytes_shifted - half->header_len : 0,
              total = half->header_len + payload_shifted + src->bytes_ready;
+    int has_new_bytes = total > half->bytes_available;
     if (src->recv_fin) {
         quicly_sendstate_shutdown(&qs->sendstate, total);
-    } else if (total <= half->bytes_available) {
+    } else if (!has_new_bytes && src->recv_reliable_reset == 0) {
         return;
     }
     half->bytes_available = total;
-    quicly_stream_sync_sendbuf(qs, 1);
-    schedule_send(qs);
+
+    /* The peer has been reset with a Reliable Size, and has received all bytes below it; reset with RESET_STREAM_AT covering them,
+     * or, if the other end does not support it, with RESET_STREAM once they have been acknowledged (see `on_send_shift`). */
+    if (src->recv_reliable_reset != 0) {
+        if (total == 0) {
+            reset_half(half, src->recv_reliable_reset);
+            return;
+        }
+        if (quicly_set_reset_stream_at(qs, src->recv_reliable_reset, total) == 0) {
+            half->reset_reliably = 1;
+            quicly_stream_sync_sendbuf(qs, 1); /* quicly_set_reset_stream_at leaves scheduling to us */
+            schedule_send(qs);
+            return;
+        }
+    }
+
+    /* activating the send side without new bytes is not allowed, unless it is to send the FIN */
+    if (has_new_bytes || src->recv_fin) {
+        quicly_stream_sync_sendbuf(qs, 1);
+        schedule_send(qs);
+    }
+    if (src->recv_reliable_reset != 0)
+        reset_if_all_shifted(half);
 }
 
 static void on_send_shift(quicly_stream_t *qs, size_t delta)
@@ -368,10 +419,11 @@ static void on_send_shift(quicly_stream_t *qs, size_t delta)
     size_t payload = delta > header_left ? delta - header_left : 0;
     half->bytes_shifted += delta;
 
-    /* Once the send side has been reset, the bytes of the peer have been discarded. Bytes are still shifted after a RESET_STREAM_AT
-     * (acknowledging the header retires the payload bytes in flight beyond it), and after a reset in response to STOP_SENDING that
-     * follows a FIN (quicly retires the bytes up to the FIN). */
-    if (qs->sendstate.app_error_code != UINT64_MAX) {
+    /* Once the send side has been reset, the bytes of the peer have been discarded, unless the reset is a RESET_STREAM_AT covering
+     * all of them (`reset_reliably`), in which case they are consumed as usual. Bytes are still shifted after a RESET_STREAM_AT
+     * covering the header only (acknowledging the header retires the payload bytes in flight beyond it), and after a reset in
+     * response to STOP_SENDING that follows a FIN (quicly retires the bytes up to the FIN). */
+    if (qs->sendstate.app_error_code != UINT64_MAX && !half->reset_reliably) {
         discard_input(src);
         return;
     }
@@ -385,6 +437,9 @@ static void on_send_shift(quicly_stream_t *qs, size_t delta)
             schedule_send(src->quic);
         }
     }
+
+    if (src->recv_reliable_reset != 0 && !half->reset_reliably)
+        reset_if_all_shifted(half);
 }
 
 static void on_send_emit(quicly_stream_t *qs, size_t off, void *_dst, size_t *len, int *wrote_all)
@@ -477,8 +532,13 @@ static void process_input(struct st_wtmoq_half_t *half)
         if (qs->recvstate.app_error_code == UINT64_MAX) {
             half->recv_fin = 1;
         } else {
-            reset_half(peer, convert_error(half, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(qs->recvstate.app_error_code)));
-            return;
+            quicly_error_t err = convert_error(half, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(qs->recvstate.app_error_code));
+            /* without a Reliable Size, or with nothing to send the bytes on, the bytes not yet sent are discarded */
+            if (half->recv_reset || peer->quic == NULL || !quicly_sendstate_is_open(&peer->quic->sendstate)) {
+                reset_half(peer, err);
+                return;
+            }
+            half->recv_reliable_reset = err;
         }
     }
     sync_send(peer);
@@ -489,6 +549,18 @@ static void on_receive(quicly_stream_t *qs, size_t off, const void *src, size_t 
     struct st_wtmoq_half_t *half = qs->data;
 
     h2o_http3_update_recvbuf(&half->recvbuf, off, src, len);
+    process_input(half);
+}
+
+/**
+ * Called by quicly for a reset without a Reliable Size; a reset with one ends the stream through `on_receive`, once the bytes below
+ * it have been received.
+ */
+static void on_receive_reset(quicly_stream_t *qs, quicly_error_t err)
+{
+    struct st_wtmoq_half_t *half = qs->data;
+
+    half->recv_reset = 1;
     process_input(half);
 }
 
@@ -513,7 +585,7 @@ static void on_stream_destroy(quicly_stream_t *qs, quicly_error_t err)
 }
 
 static const quicly_stream_callbacks_t half_callbacks = {on_stream_destroy, on_send_shift, on_send_emit,
-                                                         on_send_stop,      on_receive,    NULL};
+                                                         on_send_stop,      on_receive,    on_receive_reset};
 
 static void bind_half(struct st_wtmoq_half_t *half, quicly_stream_t *qs)
 {
@@ -1175,6 +1247,7 @@ static void on_context_init(h2o_handler_t *_handler, h2o_context_t *ctx)
                                                                 ptls_iovec_init(cid_key, sizeof(cid_key)));
     ptls_clear_memory(cid_key, sizeof(cid_key));
     tctx->quic.transport_params.max_datagram_frame_size = MAX_DATAGRAM_FRAME_SIZE;
+    tctx->quic.transport_params.reset_stream_at = 1; /* let the relay reset streams reliably */
     tctx->stream_open = (quicly_stream_open_t){on_backend_stream_open};
     tctx->quic.stream_open = &tctx->stream_open;
     tctx->receive_datagram_frame = (quicly_receive_datagram_frame_t){on_backend_datagram};

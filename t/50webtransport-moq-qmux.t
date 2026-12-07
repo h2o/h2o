@@ -101,6 +101,10 @@ package QMuxConn {
         my ($self, $id, $err) = @_;
         vi(0x04) . vi($id) . vi($err) . vi($self->{send_off}{$id} // 0);
     }
+    sub reset_stream_at_frame {
+        my ($self, $id, $err, $final_size, $reliable_size) = @_;
+        vi(0x24) . vi($id) . vi($err) . vi($final_size) . vi($reliable_size);
+    }
     sub stop_sending_frame { my ($self, $id, $err) = @_; vi(0x05) . vi($id) . vi($err) }
     sub datagram_frame { my ($self, $payload) = @_; vi(0x31) . vi(length $payload) . $payload }
     sub close_frame { my ($self, $err, $reason) = @_; vi(0x1d) . vi($err) . vi(length $reason) . $reason }
@@ -396,6 +400,77 @@ subtest 'resets' => sub {
     $relay->send($relay->stop_sending_frame(6, 9));
     ok pump([$client, $relay], sub { defined $client->stream($cu2)->{stop_sending} }), "STOP_SENDING reached the client";
     is $client->stream($cu2)->{stop_sending}, wt_error_to_http3(9), "error code mapped";
+
+    # h2o advertises reset_stream_at (draft-ietf-webtrans-http3, section 3.1), and accepts RESET_STREAM_AT from the client
+    ok exists $client->{peer_tp}{0x1d}, "reset_stream_at advertised";
+    my $cu3 = $client->open_stream(1);
+    $client->send($client->stream_frame($cu3, $wt_uni . "jkl"));
+    ok pump([$client, $relay], sub { $relay->stream(10)->{data} eq "jkl" }), "stream reached the relay";
+    $client->send($client->reset_stream_at_frame($cu3, wt_error_to_http3(8), length($wt_uni) + 3, length $wt_uni));
+    ok pump([$client, $relay], sub { defined $relay->stream(10)->{reset} || defined $client->{close} }), "reset reached the relay";
+    ok !defined $client->{close}, "connection not closed";
+    is $relay->stream(10)->{reset}, 8, "error code unmapped";
+};
+
+subtest 'reliable resets' => sub {
+    # A reset carrying a Reliable Size, here sent ahead of the bytes below it, is passed on after those bytes, with RESET_STREAM_AT
+    # if the other end supports it, otherwise with RESET_STREAM once they have been sent (draft-ietf-quic-reliable-stream-reset).
+    for my $peer_supports (1, 0) {
+        subtest($peer_supports ? "with RESET_STREAM_AT" : "without RESET_STREAM_AT" => sub {
+            my %tp = $peer_supports ? (0x1d => undef) : ();
+            my ($client, $relay, $session_id) = open_session(client_tp => \%tp, relay_tp => \%tp);
+            my $wt_uni = encode_varint(WT_STREAM_TYPE_UNI) . encode_varint($session_id);
+            ok exists $relay->{peer_tp}{0x1d}, "h2o advertises reset_stream_at to the relay";
+
+            # client to relay
+            my $cu = $client->open_stream(1);
+            $client->send($client->reset_stream_at_frame($cu, wt_error_to_http3(8), length($wt_uni) + 3, length($wt_uni) + 3),
+                $client->stream_frame($cu, $wt_uni . "abc"));
+            ok pump([$client, $relay], sub { defined $relay->stream(2)->{reset} }), "client: reset reached the relay";
+            is $relay->stream(2)->{data}, "abc", "client: bytes below the Reliable Size";
+            is $relay->stream(2)->{reset}, 8, "client: error code unmapped";
+            is $relay->stream(2)->{reset_at}, $peer_supports ? 3 : undef,
+                $peer_supports ? "client: RESET_STREAM_AT" : "client: RESET_STREAM";
+
+            # relay to client
+            my $ru = $relay->open_stream(1);
+            $relay->send($relay->reset_stream_at_frame($ru, 5, 3, 3), $relay->stream_frame($ru, "def"));
+            my $cid;
+            ok pump([$client, $relay], sub {
+                ($cid) = grep { $_ % 4 == 3 && defined $client->stream($_)->{reset} } keys %{$client->{streams}};
+                defined $cid;
+            }), "relay: reset reached the client";
+            is $client->stream($cid)->{data}, $wt_uni . "def", "relay: bytes below the Reliable Size, after the header";
+            is $client->stream($cid)->{reset}, wt_error_to_http3(5), "relay: error code mapped";
+            is $client->stream($cid)->{reset_at}, $peer_supports ? length($wt_uni) + 3 : undef,
+                $peer_supports ? "relay: RESET_STREAM_AT" : "relay: RESET_STREAM";
+
+            # the more common order: the bytes, forwarded before the reset arrives
+            my $cu2 = $client->open_stream(1);
+            $client->send($client->stream_frame($cu2, $wt_uni . "ghi"));
+            ok pump([$client, $relay], sub { $relay->stream(6)->{data} eq "ghi" }), "client, bytes first: bytes reached the relay";
+            $client->send($client->reset_stream_at_frame($cu2, wt_error_to_http3(9), length($wt_uni) + 3, length($wt_uni) + 3));
+            ok pump([$client, $relay], sub { defined $relay->stream(6)->{reset} }), "client, bytes first: reset reached the relay";
+            is $relay->stream(6)->{reset}, 9, "client, bytes first: error code unmapped";
+            is $relay->stream(6)->{reset_at}, $peer_supports ? 3 : undef, "client, bytes first: kind of reset";
+
+            my $ru2 = $relay->open_stream(1);
+            $relay->send($relay->stream_frame($ru2, "jkl"));
+            my $cid2;
+            ok pump([$client, $relay], sub {
+                ($cid2) = grep { $_ % 4 == 3 && $_ != $cid && $client->stream($_)->{data} eq $wt_uni . "jkl" }
+                    keys %{$client->{streams}};
+                defined $cid2;
+            }), "relay, bytes first: bytes reached the client";
+            $relay->send($relay->reset_stream_at_frame($ru2, 6, 3, 3));
+            ok pump([$client, $relay], sub { defined $client->stream($cid2)->{reset} }),
+                "relay, bytes first: reset reached the client";
+            is $client->stream($cid2)->{reset}, wt_error_to_http3(6), "relay, bytes first: error code mapped";
+            is $client->stream($cid2)->{reset_at}, $peer_supports ? length($wt_uni) + 3 : undef,
+                "relay, bytes first: kind of reset";
+            ok !defined $client->{close} && !defined $relay->{close}, "no connection closed";
+        });
+    }
 };
 
 subtest 'stream rejected' => sub {
