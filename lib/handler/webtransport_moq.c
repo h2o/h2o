@@ -42,6 +42,7 @@
 #define STREAM_WINDOW (1024 * 1024)
 #define CONNECT_TIMEOUT 10000 /* in milliseconds */
 #define MAX_CAPSULE_SIZE 16384
+#define MODULE_NAME "lib/handler/webtransport_moq.c"
 #define MAX_DATAGRAM_FRAME_SIZE 1500 /* advertised to the relay; same as what h2o advertises to the client */
 
 /**
@@ -771,7 +772,7 @@ static int on_write_req(void *_session, int is_end_stream)
      * that arrives after CLOSE_WEBTRANSPORT_SESSION is detected as above only when delivered together with the capsule. */
     if (!session->close_received) {
         terminate_session_streams(session);
-        close_backend(session, 0, "");
+        close_backend(session, 0, "session stream ended");
     }
     session->resp.is_final = 1;
     flush_response(session);
@@ -779,8 +780,9 @@ static int on_write_req(void *_session, int is_end_stream)
 
 Malformed:
     /* the request stream is reset with H3_INTERNAL_ERROR, for the reason stated above */
+    h2o_req_log_error(req, MODULE_NAME, "malformed capsule from the client");
     terminate_session_streams(session);
-    close_backend(session, 0, "");
+    close_backend(session, 0, "malformed capsule");
     return 1;
 }
 
@@ -1014,7 +1016,10 @@ static void on_backend_datagram(quicly_receive_datagram_frame_t *self, quicly_co
 
 /* the session */
 
-static void dispose_session(struct st_wtmoq_session_t *session)
+/**
+ * ends the session, telling the relay the reason (for its logs; the error code is 0)
+ */
+static void dispose_session(struct st_wtmoq_session_t *session, const char *reason)
 {
     if (session->disposed)
         return;
@@ -1031,7 +1036,7 @@ static void dispose_session(struct st_wtmoq_session_t *session)
         pair->session = NULL;
     }
 
-    close_backend(session, 0, "");
+    close_backend(session, 0, reason);
 
     h2o_buffer_dispose(&session->capsules);
     h2o_buffer_dispose(&session->resp.pending);
@@ -1041,12 +1046,23 @@ static void dispose_session(struct st_wtmoq_session_t *session)
 static void on_generator_stop(h2o_generator_t *_self, h2o_req_t *req)
 {
     struct st_wtmoq_session_t *session = H2O_STRUCT_FROM_MEMBER(struct st_wtmoq_session_t, super, _self);
-    dispose_session(session);
+
+    /* The request is cancelled when the client resets the request stream, or when the HTTP/3 layer closes it (e.g., the connection
+     * is being closed). Tell the relay which, including the error code of the client's reset. */
+    const char *reason = "session stream closed";
+    char buf[sizeof("session stream reset by the client (0x" H2O_UINT64_LONGEST_HEX_STR ")")];
+    quicly_stream_t *qs;
+    if (session->frontend != NULL && (qs = quicly_get_stream(session->frontend, session->session_id)) != NULL &&
+        qs->recvstate.app_error_code != UINT64_MAX) {
+        sprintf(buf, "session stream reset by the client (0x%" PRIx64 ")", qs->recvstate.app_error_code);
+        reason = buf;
+    }
+    dispose_session(session, reason); /* quicly copies the reason */
 }
 
 static void on_session_dispose(void *_session)
 {
-    dispose_session(_session);
+    dispose_session(_session, "session closed");
 }
 
 /**
