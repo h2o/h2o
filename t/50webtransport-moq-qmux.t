@@ -426,6 +426,25 @@ subtest 'client closes the session' => sub {
     ok pump([$client, $relay], sub { defined $client->stream($session_id)->{stop_sending} }), "request stream stopped";
 };
 
+subtest 'close reasons' => sub {
+    # when the session ends without CLOSE_WEBTRANSPORT_SESSION, the relay is told why, with the error code 0
+    my $check = sub {
+        my ($name, $send, $reason) = @_;
+        my ($client, $relay, $session_id) = open_session();
+        $client->send($send->($client, $session_id));
+        ok pump([$client, $relay], sub { $relay->{close} }), "$name: relay connection closed";
+        ok $relay->{close}{app}, "$name: application close";
+        is $relay->{close}{error}, 0, "$name: error code";
+        is $relay->{close}{reason}, $reason, "$name: reason";
+    };
+    $check->("FIN", sub { my ($c, $id) = @_; $c->stream_frame($id, "", 1) }, "session stream ended");
+    $check->("reset", sub { my ($c, $id) = @_; $c->reset_stream_frame($id, 0x10c) }, "session stream reset by the client (0x10c)");
+    $check->("malformed capsule", sub {
+        my ($c, $id) = @_;
+        $c->stream_frame($id, encode_h3_frame(0, encode_varint(WT_CLOSE_SESSION) . encode_varint(20000)));
+    }, "malformed capsule");
+};
+
 subtest 'data after CLOSE_WEBTRANSPORT_SESSION' => sub {
     my ($client, $relay, $session_id) = open_session();
     $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(7, "bye") . "junk")));
