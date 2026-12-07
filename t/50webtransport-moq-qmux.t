@@ -101,6 +101,10 @@ package QMuxConn {
         my ($self, $id, $err) = @_;
         vi(0x04) . vi($id) . vi($err) . vi($self->{send_off}{$id} // 0);
     }
+    sub reset_stream_at_frame {
+        my ($self, $id, $err, $final_size, $reliable_size) = @_;
+        vi(0x24) . vi($id) . vi($err) . vi($final_size) . vi($reliable_size);
+    }
     sub stop_sending_frame { my ($self, $id, $err) = @_; vi(0x05) . vi($id) . vi($err) }
     sub datagram_frame { my ($self, $payload) = @_; vi(0x31) . vi(length $payload) . $payload }
     sub close_frame { my ($self, $err, $reason) = @_; vi(0x1d) . vi($err) . vi(length $reason) . $reason }
@@ -396,6 +400,16 @@ subtest 'resets' => sub {
     $relay->send($relay->stop_sending_frame(6, 9));
     ok pump([$client, $relay], sub { defined $client->stream($cu2)->{stop_sending} }), "STOP_SENDING reached the client";
     is $client->stream($cu2)->{stop_sending}, wt_error_to_http3(9), "error code mapped";
+
+    # h2o advertises reset_stream_at (draft-ietf-webtrans-http3, section 3.1), and accepts RESET_STREAM_AT from the client
+    ok exists $client->{peer_tp}{0x1d}, "reset_stream_at advertised";
+    my $cu3 = $client->open_stream(1);
+    $client->send($client->stream_frame($cu3, $wt_uni . "jkl"));
+    ok pump([$client, $relay], sub { $relay->stream(10)->{data} eq "jkl" }), "stream reached the relay";
+    $client->send($client->reset_stream_at_frame($cu3, wt_error_to_http3(8), length($wt_uni) + 3, length $wt_uni));
+    ok pump([$client, $relay], sub { defined $relay->stream(10)->{reset} || defined $client->{close} }), "reset reached the relay";
+    ok !defined $client->{close}, "connection not closed";
+    is $relay->stream(10)->{reset}, 8, "error code unmapped";
 };
 
 subtest 'stream rejected' => sub {
