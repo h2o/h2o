@@ -112,6 +112,10 @@ struct st_h2o_http3client_req_t {
         H2O_HTTP3CLIENT_RESPONSE_STATE_CLOSED
     } response_state;
     /**
+     * number of informational responses received
+     */
+    unsigned num_informational;
+    /**
      * callback used for forwarding CONNECT-UDP using H3_DATAGRAMS
      */
     h2o_httpclient_forward_datagram_cb on_read_datagrams;
@@ -292,11 +296,11 @@ static void destroy_connection(struct st_h2o_httpclient__h3_conn_t *conn, const 
     if (conn->getaddr_req != NULL)
         h2o_hostinfo_getaddr_cancel(conn->getaddr_req);
     h2o_timer_unlink(&conn->timeout);
+    h2o_http3_dispose_conn(&conn->super);
     free(conn->server.origin_url.authority.base);
     free(conn->server.origin_url.host.base);
     free(conn->server.origin_url.path.base);
     free(conn->handshake_properties.client.session_ticket.base);
-    h2o_http3_dispose_conn(&conn->super);
     free(conn);
 }
 
@@ -584,10 +588,8 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
     if ((ret = h2o_http3_read_frame(&frame, 1, H2O_HTTP3_STREAM_TYPE_REQUEST, req->conn->super.max_frame_payload_size, src, src_end,
                                     err_desc)) != 0) {
         if (ret == H2O_HTTP3_ERROR_INCOMPLETE) {
-            if (err != 0) {
+            if (err != 0)
                 notify_response_error(req, h2o_httpclient_error_io);
-                return 0;
-            }
             return ret;
         }
         notify_response_error(req, "response header too large");
@@ -648,6 +650,10 @@ static quicly_error_t handle_input_expect_headers(struct st_h2o_http3client_req_
         if (frame_is_eos) {
             notify_response_error(req, h2o_httpclient_error_io);
             return 0;
+        }
+        if (++req->num_informational > H2O_HTTPCLIENT_MAX_INFORMATIONAL_RESPONSES) {
+            notify_response_error(req, h2o_httpclient_error_too_many_informational);
+            return H2O_HTTP3_ERROR_REQUEST_CANCELLED;
         }
         if (req->super.informational_cb != NULL &&
             req->super.informational_cb(&req->super, 0x300, status, h2o_iovec_init(NULL, 0), headers.entries, headers.size) != 0) {
