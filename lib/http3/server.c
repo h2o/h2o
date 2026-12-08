@@ -2257,7 +2257,6 @@ static void datagram_frame_receive_cb(quicly_receive_datagram_frame_t *self, qui
     if (iter == kh_end(conn->datagram_flows))
         return;
     struct st_h2o_http3_server_stream_t *stream = kh_val(conn->datagram_flows, iter);
-    assert(stream->req.forward_datagram.write_ != NULL);
 
     /* drop this datagram if req.forward_datagram.write_ has been reset */
     if (stream->req.forward_datagram.write_ == NULL)
