@@ -1715,6 +1715,12 @@ static const char *get_ssl_server_name(h2o_conn_t *_conn)
     return h2o_socket_get_ssl_server_name(conn->sock);
 }
 
+static STACK_OF(X509) * get_client_certificate(h2o_conn_t *_conn)
+{
+    struct st_h2o_http2_conn_t *conn = (void *)_conn;
+    return h2o_socket_get_peer_certificate(conn->sock);
+}
+
 static ptls_log_conn_state_t *log_state(h2o_conn_t *_conn)
 {
     struct st_h2o_http2_conn_t *conn = (void *)_conn;
@@ -1851,6 +1857,7 @@ static h2o_http2_conn_t *create_conn(h2o_context_t *ctx, h2o_hostconf_t **hosts,
         .get_peername = get_peername,
         .get_ptls = get_ptls,
         .get_ssl_server_name = get_ssl_server_name,
+        .get_client_certificate = get_client_certificate,
         .log_state = log_state,
         .get_req_id = get_req_id,
         .push_path = push_path,

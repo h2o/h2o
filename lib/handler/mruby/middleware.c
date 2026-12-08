@@ -587,6 +587,8 @@ static int retrieve_env(mrb_state *mrb, mrb_value key, mrb_value value, void *_d
     } else if (CHECK_KEY("SERVER_PROTOCOL")) {
         RETRIEVE_ENV_STR(data->env.server_protocol);
     } else if (CHECK_KEY("SERVER_SOFTWARE")) {
+    } else if (CHECK_KEY("h2o.get_client_cert_chain")) {
+        /* subrequests do not carry the client certificate */
     } else if (CHECK_KEY("h2o.remaining_delegations")) {
         RETRIEVE_ENV_NUM(data->env.remaining_delegations);
     } else if (CHECK_KEY("h2o.remaining_reprocesses")) {

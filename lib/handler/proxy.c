@@ -50,6 +50,7 @@ static int on_req(h2o_handler_t *_self, h2o_req_t *req)
     overrides->headers_cmds = self->config.headers_cmds;
     overrides->proxy_preserve_host = self->config.preserve_host;
     overrides->proxy_expect_mode = self->config.expect_mode;
+    overrides->proxy_client_cert_headers = self->config.client_cert_headers;
     overrides->forward_close_connection = self->config.forward_close_connection;
 
     /* request reprocess (note: path may become an empty string, to which one of the target URL within the socketpool will be
