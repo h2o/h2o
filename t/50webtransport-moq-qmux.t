@@ -426,6 +426,53 @@ subtest 'client closes the session' => sub {
     ok pump([$client, $relay], sub { defined $client->stream($session_id)->{stop_sending} }), "request stream stopped";
 };
 
+subtest 'close reasons' => sub {
+    # when the session ends without CLOSE_WEBTRANSPORT_SESSION, the relay is told why, with the error code 0
+    my $check = sub {
+        my ($name, $send, $reason) = @_;
+        my ($client, $relay, $session_id) = open_session();
+        $client->send($send->($client, $session_id));
+        ok pump([$client, $relay], sub { $relay->{close} }), "$name: relay connection closed";
+        ok $relay->{close}{app}, "$name: application close";
+        is $relay->{close}{error}, 0, "$name: error code";
+        is $relay->{close}{reason}, $reason, "$name: reason";
+    };
+    $check->("FIN", sub { my ($c, $id) = @_; $c->stream_frame($id, "", 1) }, "session stream ended");
+    $check->("reset", sub { my ($c, $id) = @_; $c->reset_stream_frame($id, 0x10c) }, "session stream reset by the client (0x10c)");
+    $check->("malformed capsule", sub {
+        my ($c, $id) = @_;
+        $c->stream_frame($id, encode_h3_frame(0, encode_varint(WT_CLOSE_SESSION) . encode_varint(20000)));
+    }, "malformed capsule");
+};
+
+subtest 'STOP_SENDING right after CLOSE_WEBTRANSPORT_SESSION' => sub {
+    # the client may stop reading the session stream once it has sent CLOSE_WEBTRANSPORT_SESSION (draft-ietf-webtrans-http3,
+    # section 6); the two are sent together, so that h2o handles them at once
+    my ($client, $relay, $session_id) = open_session();
+    $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(42, "bye")), 1),
+        $client->stop_sending_frame($session_id, 0x170d7b68)); # WT_SESSION_GONE
+    ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+    is $relay->{close}{error}, 42, "with the application error code";
+    is $relay->{close}{reason}, "bye", "with the reason";
+    ok pump([$client, $relay], sub { defined $client->stream($session_id)->{reset} }), "session stream reset";
+    subtest 'without FIN' => sub {
+        my ($client, $relay, $session_id) = open_session();
+        $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(42, "bye"))),
+            $client->stop_sending_frame($session_id, 0x170d7b68));
+        ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+        is $relay->{close}{error}, 42, "with the application error code";
+        ok pump([$client, $relay], sub { defined $client->stream($session_id)->{reset} }), "session stream reset";
+    };
+    subtest 'sent after STOP_SENDING' => sub {
+        # bytes received after STOP_SENDING are not passed to the handler
+        my ($client, $relay, $session_id) = open_session();
+        $client->send($client->stop_sending_frame($session_id, 0x170d7b68),
+            $client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(42, "bye")), 1));
+        ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+        is $relay->{close}{error}, 0, "without the application error code";
+    };
+};
+
 subtest 'data after CLOSE_WEBTRANSPORT_SESSION' => sub {
     my ($client, $relay, $session_id) = open_session();
     $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(7, "bye") . "junk")));
