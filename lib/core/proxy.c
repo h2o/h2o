@@ -770,6 +770,54 @@ static int write_req(void *ctx, int is_end_stream)
     return client->write_req(client, chunk, is_end_stream);
 }
 
+/**
+ * Returns if the path, when resolved by the origin, climbs above where it starts. Origins differ in how they split the path: some
+ * split only at `/` (RFC 3986), others also at `%2F` as they decode the path first. Either way, empty segments are skipped and
+ * percent-encoded dots are recognized, as origins might merge slashes or decode such octets before resolving dot-segments.
+ */
+static int path_climbs_up(const char *path, size_t len, int split_at_encoded_slash)
+{
+    size_t depth = 0, seglen = 0, num_dots = 0;
+
+    for (size_t i = 0;; ++i) {
+        int ch = -1; /* -1 indicates separator */
+        if (i < len) {
+            unsigned char decoded;
+            ch = (unsigned char)path[i];
+            if (ch == '%' && i + 2 < len && h2o_hex_decode(&decoded, path + i + 1, 2) == 0) {
+                ch = decoded;
+                i += 2;
+                if (ch == '/' && !split_at_encoded_slash)
+                    ch = 0; /* neither a separator nor a dot */
+            }
+            if (ch == '/')
+                ch = -1;
+        }
+        if (ch != -1) {
+            ++seglen;
+            if (ch == '.')
+                ++num_dots;
+            continue;
+        }
+        /* end of segment */
+        if (seglen != 0 && !(seglen == 1 && num_dots == 1)) {
+            if (seglen == 2 && num_dots == 2) {
+                if (depth == 0)
+                    return 1;
+                --depth;
+            } else {
+                ++depth;
+            }
+        }
+        if (i >= len)
+            break;
+        seglen = 0;
+        num_dots = 0;
+    }
+
+    return 0;
+}
+
 static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *errstr, h2o_iovec_t *method, h2o_url_t *url,
                                          const h2o_header_t **headers, size_t *num_headers, h2o_iovec_t *body,
                                          h2o_httpclient_proceed_req_cb *proceed_req_cb, h2o_httpclient_properties_t *props,
@@ -801,6 +849,21 @@ static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *e
             req->authority = origin->authority;
         }
         h2o_iovec_t append = req->path;
+        /* The path is sent without normalization, below the path of the origin. Refuse paths that the origin might resolve to a
+         * location above that, e.g., due to dot-segments that went above root when the request was routed, or due to `%2F` being
+         * treated differently. A path not starting with `/` is also refused, as it is a remainder following `%2F` that delimited
+         * the matched path, which would be concatenated to the last segment of the path of the origin. */
+        if (!(origin->path.len == 1 && origin->path.base[0] == '/')) {
+            size_t pathlen = req->query_at != SIZE_MAX ? req->query_at : req->path.len;
+            if ((pathlen != 0 && req->path.base[0] != '/') || path_climbs_up(req->path.base, pathlen, 0) ||
+                path_climbs_up(req->path.base, pathlen, 1)) {
+                detach_client(self);
+                h2o_send_error_400(req, "Invalid Request", "Invalid Request", 0);
+                if (self->src_req->proceed_req != NULL)
+                    self->src_req->proceed_req(self->src_req, h2o_httpclient_error_refused_stream);
+                return NULL;
+            }
+        }
         if (origin->path.base[origin->path.len - 1] == '/' && append.base[0] == '/') {
             append.base += 1;
             append.len -= 1;
