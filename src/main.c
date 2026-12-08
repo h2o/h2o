@@ -5663,10 +5663,19 @@ int main(int argc, char **argv)
     /* launch threads that fetch OCSP responses for stapling */
     h2o_sem_set_capacity(&conf.ocsp_updater.semaphore, conf.ocsp_updater.capacity);
 
+    /* apply HTTP/3 global configuration to the listeners; this has to be done before setting up session resumption, which tags QUIC
+     * tickets with the transport parameters */
+    for (size_t i = 0; i != conf.num_listeners; ++i) {
+        quicly_context_t *qctx;
+        if ((qctx = conf.listeners[i]->quic.ctx) != NULL)
+            h2o_http3_server_amend_quicly_context(&conf.globalconf, qctx);
+    }
+
     { /* Initialize SSL_CTXs for session resumption and ticket-based resumption, or disable OpenSSL resumption of listeners that
        * have at least one host with client authentication enabled, as the client's certificate chain cannot be obtained when
        * resuming. For TLS/1.3 and QUIC, when client authentication is needed, picotls automatically disables resumption on a
-       * per-host basis. Also start memcached client threads for accessing resumption information stored externally. */
+       * per-host basis. Also calculate the 0-RTT tag, which is used to prevent 0-RTT resumption when parameters change, and start
+       * memcached client threads for accessing resumption information stored externally. */
         int has_tls = 0, has_quic = 0;
         H2O_VECTOR(SSL_CTX *) ossl_resume_contexts = {NULL};
         for (size_t i = 0; i != conf.num_listeners; ++i) {
@@ -5709,13 +5718,6 @@ int main(int argc, char **argv)
                     ssl_setup_session_resumption_ptls(ptls, conf.listeners[i]->quic.ctx, &conf.listeners[i]->quic.qpack);
             }
         }
-    }
-
-    /* apply HTTP/3 global configuraton to the listeners */
-    for (size_t i = 0; i != conf.num_listeners; ++i) {
-        quicly_context_t *qctx;
-        if ((qctx = conf.listeners[i]->quic.ctx) != NULL)
-            h2o_http3_server_amend_quicly_context(&conf.globalconf, qctx);
     }
 
     /* all setup should be complete by now */
