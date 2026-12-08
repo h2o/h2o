@@ -2282,8 +2282,8 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
         h2o_configurator_errprintf(cmd, *min_version, "unknown protocol version: %s", (*min_version)->data.scalar);
     VersionFound:;
     } else {
-        /* default is >= TLSv1 */
-        ssl_options |= SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3;
+        /* default is >= TLSv1.2 */
+        ssl_options |= SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1;
     }
     if (max_version != NULL) {
         if (strcasecmp((*max_version)->data.scalar, "tlsv1.3") < 0) {
@@ -2951,6 +2951,21 @@ static struct addrinfo *resolve_address(h2o_configurator_command_t *cmd, yoml_t 
     hints.ai_protocol = protocol;
     hints.ai_flags = AI_ADDRCONFIG | AI_NUMERICSERV | AI_PASSIVE;
 
+    /* When binding to the wildcard addresses, AI_ADDRCONFIG is omitted, as it would make the set of sockets depend on non-loopback
+     * addresses for each address family being configured at startup (e.g., the IPv4 socket would be missing if DHCP has not
+     * completed yet). Rather, call `socket` to check the availability. When both families are available, `hints.ai_family` is left
+     * as AF_UNSPEC and RFC 3493 specifies that getaddrinfo returns both families with AI_ADDRCONFIG unset. */
+    if (hostname == NULL) {
+        hints.ai_flags &= ~AI_ADDRCONFIG;
+        int fd;
+#define IS_SUPPORTED(af)                                                                                                           \
+    ((fd = socket((af), socktype, protocol)) != -1 ? (close(fd), 1) : !(errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT))
+        int has_v4 = IS_SUPPORTED(AF_INET), has_v6 = IS_SUPPORTED(AF_INET6);
+#undef IS_SUPPORTED
+        if (has_v4 != has_v6)
+            hints.ai_family = has_v4 ? AF_INET : AF_INET6;
+    }
+
     if ((error = getaddrinfo(hostname, servname, &hints, &res)) != 0) {
         h2o_configurator_errprintf(cmd, node, "failed to resolve address: %s", gai_strerror(error));
         return NULL;
@@ -3224,6 +3239,10 @@ static int on_config_listen_element(h2o_configurator_command_t *cmd, h2o_configu
 
     if (strcmp(type, "unix") == 0) {
 
+        if (quic_node != NULL) {
+            h2o_configurator_errprintf(cmd, *quic_node, "QUIC cannot be used on a unix socket");
+            return -1;
+        }
         if (cc_node != NULL)
             h2o_configurator_errprintf(cmd, *cc_node, "[warning] cannot set congestion controller for unix socket");
         if (initcwnd_node != NULL)
@@ -3278,6 +3297,10 @@ static int on_config_listen_element(h2o_configurator_command_t *cmd, h2o_configu
 #endif
     ) {
         /* TCP socket */
+        if (quic_node != NULL) {
+            h2o_configurator_errprintf(cmd, *quic_node, "QUIC cannot be used on a TCP socket");
+            return -1;
+        }
 #if !defined(TCP_CONGESTION)
         if (cc_node != NULL)
             h2o_configurator_errprintf(
@@ -5631,8 +5654,17 @@ int main(int argc, char **argv)
     /* launch threads that fetch OCSP responses for stapling */
     h2o_sem_set_capacity(&conf.ocsp_updater.semaphore, conf.ocsp_updater.capacity);
 
-    { /* initialize SSL_CTXs for session resumption and ticket-based resumption (also starts memcached client threads for the
-         purpose) */
+    /* apply HTTP/3 global configuration to the listeners; this has to be done before setting up session resumption, which tags QUIC
+     * tickets with the transport parameters */
+    for (size_t i = 0; i != conf.num_listeners; ++i) {
+        quicly_context_t *qctx;
+        if ((qctx = conf.listeners[i]->quic.ctx) != NULL)
+            h2o_http3_server_amend_quicly_context(&conf.globalconf, qctx);
+    }
+
+    { /* initialize SSL_CTXs for session resumption and ticket-based resumption, including:
+       * * the calculation of the 0-RTT tag, which is used to prevent 0-RTT resumption when parameters change
+       * * the launch of memcached client threads used for session resumption */
         size_t i, j;
         int has_quic = 0;
         H2O_VECTOR(SSL_CTX *) ssl_contexts = {NULL};
@@ -5663,13 +5695,6 @@ int main(int argc, char **argv)
                     ssl_setup_session_resumption_ptls(ptls, conf.listeners[i]->quic.ctx, &conf.listeners[i]->quic.qpack);
             }
         }
-    }
-
-    /* apply HTTP/3 global configuraton to the listeners */
-    for (size_t i = 0; i != conf.num_listeners; ++i) {
-        quicly_context_t *qctx;
-        if ((qctx = conf.listeners[i]->quic.ctx) != NULL)
-            h2o_http3_server_amend_quicly_context(&conf.globalconf, qctx);
     }
 
     /* all setup should be complete by now */
