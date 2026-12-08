@@ -1113,7 +1113,7 @@ static void on_send_emit(quicly_stream_t *qs, size_t off, void *_dst, size_t *le
 Error:
     *len = 0;
     *wrote_all = 1;
-    shutdown_stream(stream, H2O_HTTP3_ERROR_EARLY_RESPONSE, H2O_HTTP3_ERROR_INTERNAL, 0, 0);
+    shutdown_stream(stream, H2O_HTTP3_ERROR_INTERNAL, H2O_HTTP3_ERROR_INTERNAL, 0, 0);
 }
 
 static void on_send_stop(quicly_stream_t *qs, quicly_error_t err)
@@ -1182,7 +1182,7 @@ static void handle_buffered_input(struct st_h2o_http3_server_stream_t *stream, i
                     if (!h2o_linklist_is_linked(&stream->link))
                         h2o_linklist_insert(&conn->delayed_streams.req_streaming, &stream->link);
                     request_run_delayed(conn);
-                } else if (!stream->req.process_called && stream->state < H2O_HTTP3_SERVER_STREAM_STATE_SEND_HEADERS) {
+                } else if (!stream->req.dispatched && stream->state < H2O_HTTP3_SERVER_STREAM_STATE_SEND_HEADERS) {
                     /* process the request, if we haven't called h2o_process_request nor send an error response */
                     switch (stream->state) {
                     case H2O_HTTP3_SERVER_STREAM_STATE_RECV_HEADERS:
@@ -1313,14 +1313,17 @@ static void run_delayed(h2o_timer_t *timer)
                 stream->req.proceed_req = proceed_request_streaming;
                 set_state(stream, H2O_HTTP3_SERVER_STREAM_STATE_SEND_HEADERS, 0);
                 h2o_process_request(&stream->req);
-            } else {
-                /* unblock, read the bytes in receive buffer */
-                stream->read_blocked = 0;
-                set_state(stream, H2O_HTTP3_SERVER_STREAM_STATE_RECV_BODY_UNBLOCKED, 0);
-                handle_buffered_input(stream, 0);
-                if (quicly_get_state(conn->h3.super.quic) >= QUICLY_STATE_CLOSING)
-                    return;
+                if (stream->req.dispatched)
+                    continue;
+                /* handlers declined request streaming, receive the entire request body */
+                close_request_streaming(stream);
             }
+            /* unblock, read the bytes in receive buffer */
+            stream->read_blocked = 0;
+            set_state(stream, H2O_HTTP3_SERVER_STREAM_STATE_RECV_BODY_UNBLOCKED, 0);
+            handle_buffered_input(stream, 0);
+            if (quicly_get_state(conn->h3.super.quic) >= QUICLY_STATE_CLOSING)
+                return;
         }
 
         /* process streams using request streaming, that have new data to submit */
@@ -1328,7 +1331,7 @@ static void run_delayed(h2o_timer_t *timer)
             struct st_h2o_http3_server_stream_t *stream =
                 H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, link, conn->delayed_streams.req_streaming.next);
             int is_end_stream = quicly_recvstate_transfer_complete(&stream->quic->recvstate);
-            assert(stream->req.process_called);
+            assert(stream->req.dispatched);
             assert(stream->req.write_req.cb != NULL);
             assert(stream->req_body != NULL);
             assert(stream->req_body->size != 0 || is_end_stream);
@@ -1349,7 +1352,7 @@ static void run_delayed(h2o_timer_t *timer)
             struct st_h2o_http3_server_stream_t *stream =
                 H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, link, conn->delayed_streams.pending.next);
             assert(stream->state == H2O_HTTP3_SERVER_STREAM_STATE_REQ_PENDING);
-            assert(!stream->req.process_called);
+            assert(!stream->req.dispatched);
             assert(!stream->read_blocked);
             h2o_linklist_unlink(&stream->link);
             made_progress = 1;
@@ -1358,6 +1361,8 @@ static void run_delayed(h2o_timer_t *timer)
         }
 
     } while (made_progress);
+
+    h2o_quic_schedule_timer(&conn->h3.super);
 }
 
 quicly_error_t handle_input_post_trailers(struct st_h2o_http3_server_stream_t *stream, const uint8_t **src, const uint8_t *src_end,
@@ -1429,7 +1434,7 @@ quicly_error_t handle_input_expect_data(struct st_h2o_http3_server_stream_t *str
             stream->req.content_length - stream->req.req_body_bytes_received < frame.length) {
             /* The only viable option here is to reset the stream, as we might have already started streaming the request body
              * upstream. This behavior is consistent with what we do in HTTP/2. */
-            shutdown_stream(stream, H2O_HTTP3_ERROR_EARLY_RESPONSE, H2O_HTTP3_ERROR_GENERAL_PROTOCOL, in_generator, 0);
+            shutdown_stream(stream, H2O_HTTP3_ERROR_MESSAGE, H2O_HTTP3_ERROR_GENERAL_PROTOCOL, in_generator, 0);
             return 0;
         }
         break;
@@ -1793,6 +1798,12 @@ static void do_send(h2o_ostream_t *_ostr, h2o_req_t *_req, h2o_sendvec_t *bufs, 
     case H2O_HTTP3_SERVER_STREAM_STATE_SEND_HEADERS: {
         h2o_iovec_t datagram_flow_id;
         ssize_t priority_header_index;
+        if (stream->req.upstream_refused) {
+            /* to let the client retry, reject the request without sending a response (RFC 9114 Section 4.1.1) */
+            shutdown_stream(stream, H2O_HTTP3_ERROR_REQUEST_REJECTED, H2O_HTTP3_ERROR_REQUEST_REJECTED, 1, 0);
+            h2o_quic_schedule_timer(&get_conn(stream)->h3.super);
+            return;
+        }
         if (stream->req.send_server_timing != 0)
             h2o_add_server_timing_header(&stream->req, 0 /* TODO add support for trailers; it's going to be a little complex as we
                                                           * need to build trailers the moment they are emitted onto wire */);
@@ -2434,7 +2445,8 @@ h2o_http3_conn_t *h2o_http3_server_accept(h2o_http3_server_ctx_t *ctx, quicly_ad
         quicly_cc_calc_initial_cwnd(ctx->super.quic->egress[quicly_get_alt_egress(qconn)].cc.initcwnd_packets,
                                     ctx->super.quic->transport_params.max_udp_payload_size) *
         4; /* sending jumpstart token is meaningless until CWND has grown 2x of IW, which translates to 4x data being sent */
-    h2o_http3_setup(&conn->h3, qconn);
+    if (h2o_http3_setup(&conn->h3, qconn) != 0)
+        h2o_fatal("no memory");
 
     H2O_PROBE_CONN(H3S_ACCEPT, &conn->super, &conn->super, conn->h3.super.quic, h2o_conn_get_uuid(&conn->super));
     H2O_LOG_CONN(h3s_accept, &conn->super, {
