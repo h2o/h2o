@@ -1211,6 +1211,14 @@ struct st_quic_keyset_t {
 static __thread struct {
     unsigned generation;
     H2O_VECTOR(struct st_quic_keyset_t) keys;
+    /**
+     * name of the session ticket from which the active keyset (i.e., `keys.entries[0]`) has been derived
+     */
+    unsigned char active_name[16];
+    /**
+     * incremented whenever the active keyset changes (see `get_cid_key_generation`)
+     */
+    uint64_t active_generation;
 } quic_keys = {UINT_MAX /* the value needs to be one smaller than session_tickets.generation */};
 
 static void init_quic_keyset(struct st_quic_keyset_t *keyset, uint8_t name, ptls_iovec_t master_secret)
@@ -1281,6 +1289,10 @@ static struct st_quic_keyset_t *update_quic_keys(void)
                 quic_keys.keys.entries + quic_keys.keys.size, ticket->name[0],
                 ptls_iovec_init(ticket->keybuf, EVP_CIPHER_key_length(ticket->cipher) + EVP_MD_block_size(ticket->hmac)));
         }
+        if (memcmp(quic_keys.active_name, session_tickets.tickets.entries[0]->name, sizeof(quic_keys.active_name)) != 0) {
+            memcpy(quic_keys.active_name, session_tickets.tickets.entries[0]->name, sizeof(quic_keys.active_name));
+            ++quic_keys.active_generation;
+        }
         pthread_rwlock_unlock(&session_tickets.rwlock);
 
         /* update our counter */
@@ -1346,7 +1358,17 @@ static int generate_stateless_reset_token(quicly_cid_encryptor_t *self, void *to
     return keyset->cid->generate_stateless_reset_token(keyset->cid, token, encrypted + 1);
 }
 
-quicly_cid_encryptor_t quic_cid_encryptor = {encrypt_cid, decrypt_cid, generate_stateless_reset_token};
+/**
+ * Returns a value that changes whenever the keyset used by `encrypt_cid` changes, so that quicly replaces the CIDs encrypted using
+ * the previous one before it is discarded. Otherwise, packets of long-lived connections become undecryptable once that happens.
+ */
+static uint64_t get_cid_key_generation(quicly_cid_encryptor_t *self)
+{
+    update_quic_keys();
+    return quic_keys.active_generation;
+}
+
+quicly_cid_encryptor_t quic_cid_encryptor = {encrypt_cid, decrypt_cid, generate_stateless_reset_token, get_cid_key_generation};
 
 quicly_error_t quic_decrypt_address_token(quicly_address_token_plaintext_t *pt, ptls_iovec_t input, const char **err_desc)
 {
