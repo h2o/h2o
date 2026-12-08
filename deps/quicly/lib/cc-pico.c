@@ -450,8 +450,8 @@ static void abba_fit_model(struct st_quicly_cc_abba_t *state)
     double wl = state->low.cwnd, rl = state->low.rtt;
     double wh = state->high.cwnd, rh = state->high.rtt;
 
-    /* A new minimum can move the low point to or beyond the congestion window. Preserve the previous model so that the
-     * lower RTT increases acceleration; refitting through the new low point would erase that growth signal. */
+    /* The low window is the one left by the reduction and is below the high window, unless Jump Start or Rapid Start adjusted CWND
+     * during recovery. Leave the model unfit if no span of windows is available. */
     if (wh <= wl)
         return;
     /* A small RTT span is not enough to estimate a useful slope; retain a horizontal model until the queue has drained enough. */
@@ -501,9 +501,11 @@ static void abba_on_acked(struct st_quicly_cc_abba_t *state, uint32_t cwnd, cons
         state->low.rtt = state->high.rtt;
         fit = 1;
     }
-    /* Retain the low point until RTT improves by at least 1ms, ignoring smaller changes as noise. */
-    if (state->low.rtt - rtt->latest >= 1) {
-        state->low.cwnd = cwnd;
+    /* A lower RTT shows that the earlier samples were inflated by jitter; correct the RTT of the low point, but retain its window,
+     * as the growth since is real and is what acceleration is based on. Once the model has been redrawn from the origin, the low
+     * point plays no part; refitting through it would revive the abandoned line far outside its range, letting a lower RTT lower
+     * the RTT target being pursued. */
+    if (state->b != 0 && rtt->latest < state->low.rtt) {
         state->low.rtt = rtt->latest;
         fit = 1;
     }
@@ -561,13 +563,13 @@ static uint32_t abba_on_growth(struct st_quicly_cc_abba_t *state, uint32_t cwnd,
             gain = max_gain[use_ecn_beta];
     }
 
+    /* Limit accelerated growth to half the bytes acked, so that CWND grows by no more than 1.5x per RTT, the bound CUBIC applies
+     * (RFC 9438, Sections 4.4 and 4.5). `cubic_cwnd` is not limited by this. */
+    if (gain > 0.5)
+        gain = 0.5;
+
     /* Compete with ordinary growth from the same pre-ACK CWND. */
     double increase = acked * gain + state->increase_remainder;
-
-    /* Limit accelerated growth to half the pre-ACK CWND. This is a per-ACK safety cap, not the normal growth rate; it  does not cap
-     the ordinary policy's candidate. Include fractional carry and round down for odd-sized windows. */
-    if (increase > cwnd / 2)
-        increase = cwnd / 2;
 
     /* If ordinary CUBIC has already supplied at least the requested increase, use that and do not bank unused acceleration. */
     if (cwnd + increase <= cubic_cwnd)
