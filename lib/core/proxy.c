@@ -668,7 +668,8 @@ static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errs
 
     /* extended CONNECT: adjust response based on the HTTP versions being used (TODO proper check of status code based on upstream
      * HTTP version) */
-    if (req->upgrade.base != NULL && (req->res.status == 101 || (200 <= req->res.status && req->res.status <= 299))) {
+    if (client->upgrade_to != NULL && req->upgrade.base != NULL &&
+        (req->res.status == 101 || (200 <= req->res.status && req->res.status <= 299))) {
         assert(req->is_tunnel_req);
         if (req->version < 0x200) {
             req->res.status = 101;
@@ -889,7 +890,9 @@ static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *e
     *body = h2o_iovec_init(NULL, 0);
     *proceed_req_cb = NULL;
     self->req_done = 1;
-    if (self->src_req->entity.base != NULL) {
+    /* When an upgrade request is converted to an ordinary request (i.e., not tunneled), the bytes following the request headers are
+     * not part of the request; do not forward them. */
+    if (self->src_req->entity.base != NULL && !(req->is_tunnel_req && self->client->upgrade_to == NULL)) {
         *body = self->src_req->entity;
         if (self->src_req->proceed_req != NULL) {
             *proceed_req_cb = proceed_request;
