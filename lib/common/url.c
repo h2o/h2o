@@ -369,6 +369,9 @@ void h2o_url_resolve_path(h2o_iovec_t *base, h2o_iovec_t *relative)
 {
     size_t base_path_len = base->len, rel_path_offset = 0;
 
+    /* the backward scans below for `/` rely on the base path starting with one */
+    assert(base->len != 0 && base->base[0] == '/');
+
     if (relative->len != 0 && relative->base[0] == '/') {
         base_path_len = 0;
     } else {
