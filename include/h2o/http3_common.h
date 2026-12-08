@@ -51,7 +51,10 @@
 #define H2O_HTTP3_STREAM_TYPE_PUSH_STREAM 1
 #define H2O_HTTP3_STREAM_TYPE_QPACK_ENCODER 2
 #define H2O_HTTP3_STREAM_TYPE_QPACK_DECODER 3
+#define H2O_HTTP3_STREAM_TYPE_WEBTRANSPORT 0x54 /* a unidirectional stream of a WebTransport session (draft-ietf-webtrans-http3-02 4.2) */
 #define H2O_HTTP3_STREAM_TYPE_REQUEST 0x4000000000000000 /* internal type */
+/* the signal value that starts a bidirectional stream of a WebTransport session (draft-ietf-webtrans-http3-02 4.3); it takes the place of a frame type, with the session id after it and no length */
+#define H2O_HTTP3_FRAME_TYPE_WEBTRANSPORT_STREAM 0x41
 
 #define H2O_HTTP3_SETTINGS_QPACK_MAX_TABLE_CAPACITY 1
 #define H2O_HTTP3_SETTINGS_MAX_FIELD_SECTION_SIZE 6
@@ -59,6 +62,7 @@
 #define H2O_HTTP3_SETTINGS_ENABLE_CONNECT_PROTOCOL 8
 #define H2O_HTTP3_SETTINGS_H3_DATAGRAM_DRAFT03 0x276
 #define H2O_HTTP3_SETTINGS_H3_DATAGRAM 0x33
+#define H2O_HTTP3_SETTINGS_ENABLE_WEBTRANSPORT 0x2b603742 /* draft-ietf-webtrans-http3-02 3.1: the value is 0 or 1 */
 
 #define H2O_HTTP3_ERROR_NONE QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x100)
 #define H2O_HTTP3_ERROR_GENERAL_PROTOCOL QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x101)
@@ -91,6 +95,8 @@
 #define H2O_HTTP3_ERROR_USER1 -256
 
 #define H2O_HTTP3_DEFAULT_MAX_CONCURRENT_STREAMING_REQUESTS 1
+#define H2O_HTTP3_DEFAULT_MAX_STREAMS_UNI 10
+#define H2O_HTTP3_DEFAULT_WEBTRANSPORT_MAX_SESSIONS 8
 
 typedef struct st_h2o_quic_ctx_t h2o_quic_ctx_t;
 typedef struct st_h2o_quic_conn_t h2o_quic_conn_t;
@@ -313,6 +319,17 @@ typedef struct st_h2o_http3_conn_callbacks_t {
     void (*qpack_unblock_streams)(h2o_http3_conn_t *conn, uint64_t insert_count);
 } h2o_http3_conn_callbacks_t;
 
+/**
+ * what the server does with a unidirectional stream of a WebTransport session of the peer; `open` is given the QUIC stream and the
+ * session id once both are read and returns what the other calls get as `data`, or NULL to refuse the stream
+ */
+struct st_h2o_http3_webtransport_uni_t {
+    void *(*open)(h2o_http3_conn_t *conn, quicly_stream_t *qs, uint64_t session_id);
+    void (*input)(void *data, h2o_iovec_t bytes, int is_fin);
+    void (*reset)(void *data, uint64_t error_code);
+    void (*dispose)(void *data);
+};
+
 struct st_h2o_http3_conn_t {
     /**
      *
@@ -336,7 +353,17 @@ struct st_h2o_http3_conn_t {
     struct {
         uint64_t max_field_section_size;
         unsigned h3_datagram : 1;
+        unsigned webtransport : 1;
     } peer_settings;
+    /**
+     * a boolean: the SETTINGS this side sends carry ENABLE_WEBTRANSPORT (set by the server before h2o_http3_setup, from the configuration)
+     */
+    unsigned webtransport_enabled : 1;
+    /**
+     * the hooks of the server for the unidirectional streams of a WebTransport session that the peer opens (type 0x54 and the session
+     * id); NULL when the connection does not carry sessions
+     */
+    const struct st_h2o_http3_webtransport_uni_t *webtransport_uni;
     struct {
         struct {
             struct st_h2o_http3_ingress_unistream_t *control;
