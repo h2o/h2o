@@ -44,11 +44,17 @@ static void on_upgrade_complete(void *_params, h2o_socket_t *sock, size_t reqsiz
 
     if (sock != NULL) {
         h2o_socket_export_t info;
+        int dupfd;
         if (h2o_socket_export(sock, &info) != 0)
             h2o_fatal("h2o_socket_export failed");
-        /* register log fd after writing HTTP response, as log is written by multiple threads */
-        if (ptls_log_add_fd(info.fd, params->sample_ratio, params->trace, params->sni, params->address, params->appdata) != 0)
-            h2o_fatal("failed to add fd to h2olog");
+        if (info.ssl != NULL || (dupfd = dup(info.fd)) == -1) {
+            /* h2olog is run locally and TLS is not used; detect and close for completeness */
+        } else {
+            /* register log fd after writing HTTP response, as log is written by multiple threads */
+            if (ptls_log_add_fd(dupfd, params->sample_ratio, params->trace, params->sni, params->address, params->appdata) != 0)
+                h2o_fatal("failed to add fd to h2olog");
+        }
+        h2o_socket_dispose_export(&info);
     }
 
     destroy_params(params);
