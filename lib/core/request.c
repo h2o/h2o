@@ -71,16 +71,12 @@ static struct st_deferred_request_action_t *create_deferred_action(h2o_req_t *re
     return action;
 }
 
-static h2o_hostconf_t *find_hostconf(h2o_hostconf_t **hostconfs, h2o_iovec_t authority, uint16_t default_port,
+static h2o_hostconf_t *find_hostconf(h2o_mem_pool_t *pool, h2o_hostconf_t **hostconfs, h2o_iovec_t authority, uint16_t default_port,
                                      h2o_iovec_t *wildcard_match)
 {
     h2o_iovec_t hostname;
     uint16_t port;
     char *hostname_lc;
-
-    /* safe-guard for alloca */
-    if (authority.len >= 65536)
-        return NULL;
 
     /* extract the specified hostname and port */
     if (h2o_url_parse_hostport(authority.base, authority.len, &hostname, &port) == NULL)
@@ -89,7 +85,7 @@ static h2o_hostconf_t *find_hostconf(h2o_hostconf_t **hostconfs, h2o_iovec_t aut
         port = default_port;
 
     /* convert supplied hostname to lower-case */
-    hostname_lc = alloca(hostname.len);
+    hostname_lc = h2o_mem_alloc_pool(pool, char, hostname.len);
     h2o_strcopytolower(hostname_lc, hostname.base, hostname.len);
 
     do {
@@ -137,7 +133,7 @@ h2o_hostconf_t *h2o_req_setup(h2o_req_t *req)
     /* find the host context (or use the default if authority is missing or is of zero-length) */
     if (req->input.authority.len != 0) {
         if (req->conn->hosts[1] == NULL ||
-            (hostconf = find_hostconf(req->conn->hosts, req->input.authority, req->input.scheme->default_port,
+            (hostconf = find_hostconf(&req->pool, req->conn->hosts, req->input.authority, req->input.scheme->default_port,
                                       &req->authority_wildcard_match)) == NULL)
             hostconf = find_default_hostconf(req->conn->hosts);
     } else {
@@ -414,8 +410,8 @@ void h2o_delegate_request_deferred(h2o_req_t *req)
 static void process_resolved_request(h2o_req_t *req, h2o_hostconf_t **hosts)
 {
     h2o_hostconf_t *hostconf;
-    if (req->overrides == NULL &&
-        (hostconf = find_hostconf(hosts, req->authority, req->scheme->default_port, &req->authority_wildcard_match)) != NULL) {
+    if (req->overrides == NULL && (hostconf = find_hostconf(&req->pool, hosts, req->authority, req->scheme->default_port,
+                                                            &req->authority_wildcard_match)) != NULL) {
         setup_pathconf(req, hostconf);
         call_handlers(req, req->pathconf->handlers.entries);
         return;
@@ -791,6 +787,18 @@ void h2o_send_redirect(h2o_req_t *req, int status, const char *reason, const cha
     h2o_send(req, bufs, bufcnt, H2O_SEND_STATE_FINAL);
 }
 
+/**
+ * Returns the path to be used as the base when resolving relative URLs against the request. The base must start with a slash, but
+ * the path of the request might not (e.g., `GET abc HTTP/1.1`); in such case, a slash is prepended, the same way such paths are
+ * normalized for routing.
+ */
+static h2o_iovec_t get_base_path(h2o_req_t *req)
+{
+    if (req->path.len != 0 && req->path.base[0] == '/')
+        return req->path;
+    return h2o_concat(&req->pool, h2o_iovec_init(H2O_STRLIT("/")), req->path);
+}
+
 void h2o_send_redirect_internal(h2o_req_t *req, h2o_iovec_t method, const char *url_str, size_t url_len, int preserve_overrides)
 {
     h2o_url_t url;
@@ -817,7 +825,7 @@ void h2o_send_redirect_internal(h2o_req_t *req, h2o_iovec_t method, const char *
             preserve_overrides = 0;
         }
     }
-    h2o_iovec_t base_path = req->path;
+    h2o_iovec_t base_path = get_base_path(req);
     h2o_url_resolve_path(&base_path, &url.path);
     url.path = h2o_concat(&req->pool, base_path, url.path);
 
@@ -905,7 +913,7 @@ int h2o_req_resolve_internal_redirect_url(h2o_req_t *req, h2o_iovec_t dest, h2o_
     } else {
         h2o_url_t base;
         /* we MUST to set authority to that of hostconf, or internal redirect might create a TCP connection */
-        if (h2o_url_init(&base, req->scheme, req->hostconf->authority.hostport, req->path) != 0) {
+        if (h2o_url_init(&base, req->scheme, req->hostconf->authority.hostport, get_base_path(req)) != 0) {
             return -1;
         }
         h2o_url_resolve(&req->pool, &base, &input, resolved);

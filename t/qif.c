@@ -272,10 +272,11 @@ static int decode_header_block(h2o_qpack_decoder_t *dec, h2o_mem_pool_t *pool, F
         h2o_iovec_t datagram_flow_id = {NULL};
         h2o_qpack_section_stats_t stats = {0};
         uint8_t header_ack[H2O_HPACK_ENCODE_INT_MAX_LENGTH];
-        size_t header_ack_len, i;
+        size_t content_length, header_ack_len, i;
         const char *err_desc = NULL;
-        if ((ret = h2o_qpack_parse_response(pool, dec, stream_id, &status, &headers, &datagram_flow_id, num_blocked, blocked_ref,
-                                            &stats, header_ack, &header_ack_len, buf, chunk_size, &err_desc)) != 0) {
+        if ((ret =
+                 h2o_qpack_parse_response(pool, dec, stream_id, &status, &headers, &content_length, &datagram_flow_id, num_blocked,
+                                          blocked_ref, &stats, header_ack, &header_ack_len, buf, chunk_size, &err_desc)) != 0) {
             if (ret == H2O_HTTP3_ERROR_INCOMPLETE)
                 return ret;
             fprintf(stderr, "failed to decode stream %" PRIu64 ":%s\n", stream_id, err_desc);
@@ -284,6 +285,8 @@ static int decode_header_block(h2o_qpack_decoder_t *dec, h2o_mem_pool_t *pool, F
         if (*blocked_ref != 0)
             return H2O_HTTP3_ERROR_INCOMPLETE;
         fprintf(outp, "#stream\t%" PRIu64 "\n:status\t%d\n", stream_id, status);
+        if (content_length != SIZE_MAX)
+            fprintf(outp, "content-length\t%zu\n", content_length);
         if (datagram_flow_id.base != NULL)
             fprintf(outp, "datagram-flow-id\t%.*s\n", (int)datagram_flow_id.len, datagram_flow_id.base);
         for (i = 0; i != headers.size; ++i) {

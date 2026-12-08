@@ -271,10 +271,9 @@ static void post_response(struct st_h2o_mruby_http_request_context_t *ctx, int s
     /* set headers */
     mrb_value headers_hash = mrb_hash_new_capa(mrb, (int)num_headers);
     for (i = 0; i < num_headers; ++i) {
-        /* skip the headers, we determine the eos! */
-        if (h2o_memis(headers_sorted[i].name->base, headers_sorted[i].name->len, H2O_STRLIT("content-length")) ||
-            h2o_memis(headers_sorted[i].name->base, headers_sorted[i].name->len, H2O_STRLIT("transfer-encoding")))
-            continue;
+        /* the HTTP clients do not include the header fields that determine the eos */
+        assert(headers_sorted[i].name != &H2O_TOKEN_CONTENT_LENGTH->buf &&
+               headers_sorted[i].name != &H2O_TOKEN_TRANSFER_ENCODING->buf);
         /* build and set the hash entry; the strings are copied, as the hash might outlive the memory pool of `ctx` */
         mrb_value k = h2o_mruby_new_str(mrb, headers_sorted[i].name->base, headers_sorted[i].name->len);
         mrb_value v = h2o_mruby_new_str(mrb, headers_sorted[i].value.base, headers_sorted[i].value.len);

@@ -194,7 +194,7 @@ static void record_error(struct st_connect_handler_t *handler, h2o_req_t *req, c
     char dest_addr_strbuf[NI_MAXHOST];
     h2o_iovec_t dest_addr_str = h2o_iovec_init(NULL, 0);
     if (addr != NULL) {
-        size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, dest_addr_strbuf);
+        size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, 1, dest_addr_strbuf);
         if (len != SIZE_MAX) {
             dest_addr_str = h2o_iovec_init(dest_addr_strbuf, len);
         }
@@ -215,7 +215,7 @@ static void record_connect_success(struct st_connect_generator_t *self)
     H2O_PROBE_REQUEST(CONNECT_SUCCESS, self->src_req, addr->sa);
 
     char dest_addr_strbuf[NI_MAXHOST];
-    size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, dest_addr_strbuf);
+    size_t len = h2o_socket_getnumerichost(addr->sa, addr->salen, 1, dest_addr_strbuf);
     if (len != SIZE_MAX) {
         add_proxy_status_header(self->handler, self->src_req, NULL, NULL, NULL, h2o_iovec_init(dest_addr_strbuf, len));
     }
@@ -675,6 +675,8 @@ static void tcp_on_connect(h2o_socket_t *_sock, const char *err)
         set_last_error(self, ERROR_CLASS_CONNECT, err);
         h2o_socket_close(self->sock);
         self->sock = NULL;
+        /* stop the connection attempt delay timer of the attempt that just failed */
+        h2o_timer_unlink(&self->eyeball_delay);
         try_connect(self);
         return;
     }
@@ -836,6 +838,10 @@ static int udp_write_stream(void *_self, int is_end_stream)
 static void udp_write_datagrams(h2o_req_t *_req, h2o_iovec_t *datagrams, size_t num_datagrams)
 {
     struct st_connect_generator_t *self = _req->write_req.ctx;
+
+    /* the socket might have been closed due to a read error or an I/O timeout */
+    if (self->socket_closed)
+        return;
 
     reset_io_timeout(self);
 

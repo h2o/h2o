@@ -203,6 +203,12 @@ static void clear_timeouts(struct st_h2o_http1_conn_t *conn)
     set_req_io_timeout(conn, 0, NULL);
 }
 
+static void on_delayed_cleanup(h2o_timer_t *entry)
+{
+    struct st_h2o_http1_conn_t *conn = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http1_conn_t, _timeout_entry, entry);
+    cleanup_connection(conn);
+}
+
 static void entity_read_do_send_error(struct st_h2o_http1_conn_t *conn, int status, size_t status_error_index, const char *reason,
                                       const char *body)
 {
@@ -217,8 +223,12 @@ static void entity_read_do_send_error(struct st_h2o_http1_conn_t *conn, int stat
         h2o_send_error_generic(&conn->req, status, reason, body, H2O_SEND_ERROR_HTTP1_CLOSE_CONNECTION);
     } else {
         conn->req.http1_is_persistent = 0;
-        if (conn->req.is_tunnel_req || conn->_ostr_final.state == OSTREAM_STATE_DONE)
-            cleanup_connection(conn);
+        /* The connection is closed using zero timeout, as this function might be called through `proceed_req` by the generator,
+         * which cannot be disposed while it is running. */
+        if (conn->req.is_tunnel_req || conn->_ostr_final.state == OSTREAM_STATE_DONE) {
+            conn->_timeout_entry.cb = on_delayed_cleanup;
+            h2o_timer_link(conn->super.ctx->loop, 0, &conn->_timeout_entry);
+        }
     }
 }
 
@@ -381,8 +391,11 @@ static const char *init_headers(h2o_mem_pool_t *pool, h2o_headers_t *headers, co
             /* reject multiline header */
             if (src[i].name_len == 0)
                 return "line folding of header fields is not supported";
-            char orig_case[src[i].name_len];
-            /* preserve the original case */
+            /* preserve the original case; names that do not fit in the buffer on stack are copied to the pool, as the length is
+             * controlled by the client and can be as large as H2O_MAX_REQLEN */
+            char orig_case_buf[64], *orig_case = src[i].name_len <= sizeof(orig_case_buf)
+                                                     ? orig_case_buf
+                                                     : h2o_mem_alloc_pool(pool, char, src[i].name_len);
             memcpy(orig_case, src[i].name, src[i].name_len);
             /* convert to lower-case in-place */
             h2o_strtolower((char *)src[i].name, src[i].name_len);
@@ -1222,6 +1235,12 @@ static const char *get_ssl_server_name(h2o_conn_t *_conn)
     return h2o_socket_get_ssl_server_name(conn->sock);
 }
 
+static STACK_OF(X509) * get_client_certificate(h2o_conn_t *_conn)
+{
+    struct st_h2o_http1_conn_t *conn = (void *)_conn;
+    return h2o_socket_get_peer_certificate(conn->sock);
+}
+
 static ptls_log_conn_state_t *log_state(h2o_conn_t *_conn)
 {
     struct st_h2o_http1_conn_t *conn = (void *)_conn;
@@ -1287,6 +1306,7 @@ static const h2o_conn_callbacks_t h1_callbacks = {
     .get_peername = get_peername,
     .get_ptls = get_ptls,
     .get_ssl_server_name = get_ssl_server_name,
+    .get_client_certificate = get_client_certificate,
     .log_state = log_state,
     .close_idle_connection = close_idle_connection,
     .foreach_request = foreach_request,

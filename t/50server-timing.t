@@ -91,6 +91,14 @@ EOT
         ok defined($sts->[0]->{connect});
     };
     
+    subtest 'http1 request with content-length' => sub {
+        my $resp = `curl --silent --dump-header /dev/stdout --http1.1 --data hello http://127.0.0.1:$server->{port}/`;
+        like $resp, qr{^HTTP/1\.1 }s, "got response";
+        my @sts = map { parse_server_timing($_) } ($resp =~ /^server-timing: (.+?)\r?$/mg);
+        is scalar(@sts), 1, 'no server timing trailer';
+        ok defined($sts[0]->{connect});
+    };
+
     subtest 'http2 is always ok' => sub {
         my ($sts) = nghttp_get($server, '/');
         is scalar(@$sts), 2, 'header and trailer';

@@ -112,6 +112,22 @@ module H2O
           return addr || ""
         end
 
+        def client_cert(forwarded=false)
+          if forwarded
+            if (value = @env['HTTP_CLIENT_CERT']) && (m = value.strip.match(/\A:([A-Za-z0-9+\/]*=*):\z/))
+              return m[1].unpack("m")[0]
+            end
+            return ""
+          end
+          chain = _client_cert_chain
+          return chain ? chain[0] : ""
+        end
+
+        def client_cert_ca
+          chain = _client_cert_chain
+          return chain ? chain[-1] : ""
+        end
+
         def path
           return @env["PATH_INFO"] || ""
         end
@@ -127,6 +143,13 @@ module H2O
 
         def user_agent
           return header("User-Agent") || ""
+        end
+
+        private
+
+        def _client_cert_chain
+          getter = @env['h2o.get_client_cert_chain']
+          return getter ? getter.call : nil
         end
 
       end

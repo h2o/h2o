@@ -123,6 +123,28 @@ class ACLTest < MTest::Unit::TestCase
         assert_equal(403, handler.call({ "REMOTE_ADDR" => "192.168.0.1", "HTTP_X_FORWARDED_FOR" => "127.0.0.1"})[0])
     end
 
+    def test_client_cert
+        handler = acl {
+            respond(200) { client_cert == "leaf" && client_cert_ca == "anchor" }
+            respond(403)
+        }
+        assert_equal(200, handler.call({ "h2o.get_client_cert_chain" => proc { ["leaf", "intermediate", "anchor"] } })[0])
+        assert_equal(403, handler.call({ "h2o.get_client_cert_chain" => proc { nil } })[0])
+        assert_equal(403, handler.call({})[0])
+        # the header field is ignored unless forwarded is set to true
+        assert_equal(403, handler.call({ "HTTP_CLIENT_CERT" => ":bGVhZg==:" })[0])
+    end
+
+    def test_client_cert_forwarded
+        handler = acl {
+            respond(200) { client_cert(true) == "leaf" }
+            respond(403)
+        }
+        assert_equal(200, handler.call({ "HTTP_CLIENT_CERT" => ":bGVhZg==:" })[0])
+        assert_equal(403, handler.call({ "HTTP_CLIENT_CERT" => "bGVhZg==" })[0])
+        assert_equal(403, handler.call({ "h2o.get_client_cert_chain" => proc { ["leaf", "anchor"] } })[0])
+    end
+
     def test_path
         handler = acl {
             respond(200) { path == "/foo" }

@@ -204,6 +204,34 @@ $ctx->{directive}->(
 
 <?
 $ctx->{directive}->(
+    name    => "proxy.client-cert-headers",
+    levels  => [ qw(global host path extension) ],
+    default => q{proxy.client-cert-headers: EMIT},
+    desc    => "Specifies how the <code>client-cert</code> and <code>client-cert-chain</code> request headers (<a href=\"https://www.rfc-editor.org/rfc/rfc9440\">RFC 9440</a>) are handled.",
+)->(sub {
+?>
+<p>
+The value is one of the following:
+</p>
+<dl>
+<dt><code>EMIT</code></dt>
+<dd>the headers sent by the client are removed, and the <code>client-cert</code> header is set to the client certificate if the client has been authenticated (see <a href="configure/base_directives.html#client-ca-file"><code>client-ca-file</code></a>)</dd>
+<dt><code>EMIT-WITH-CHAIN</code></dt>
+<dd>same as <code>EMIT</code>, except that the <code>client-cert-chain</code> header is also set to the rest of the verified certificate chain, ending with the trust anchor</dd>
+<dt><code>DROP</code></dt>
+<dd>the headers sent by the client are removed</dd>
+<dt><code>PRESERVE</code></dt>
+<dd>the headers sent by the client are forwarded as they are; this mode should be used only when H2O receives requests solely from TLS-terminating proxies that it trusts, and those proxies set the headers</dd>
+</dl>
+<p>
+The client certificate is the one verified during the TLS handshake, using the <a href="configure/base_directives.html#client-ca-file"><code>client-ca-file</code></a> of the host selected by SNI.
+When a listener is shared by multiple hosts, a client can send requests for any of those hosts on the same connection, and therefore the host to which a request is routed might be different from the host selected by SNI.
+If such hosts have different <code>client-ca-file</code>s, it must be checked that the certificate is issued by a trusted CA, for example by using the <code>client_cert_ca</code> method of <a href="configure/access_control.html">Access Control</a>, or by the backend checking the trust anchor sent in the <code>client-cert-chain</code> header when <code>EMIT-WITH-CHAIN</code> is used.
+</p>
+? })
+
+<?
+$ctx->{directive}->(
     name    => "proxy.expect",
     levels  => [ qw(global) ],
     since   => "2.3",

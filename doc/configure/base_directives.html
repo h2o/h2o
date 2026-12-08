@@ -424,6 +424,10 @@ path to a file of Certificate Authority (CA) certificates used to verify client 
 If set, H2O will request a client certificate from connecting clients and validate it against these CAs.
 Connections lacking a valid client certificate (either not provided or not signed by one of the given CAs) will be rejected.
 This enables mutual TLS (mTLS) authentication.
+Note that when a listener is shared by multiple hosts, only some of which require mutual authentication, this attribute alone does not protect the hosts that require it.
+For example, when hosts <code>a.example.com</code> (with mutual authentication) and <code>b.example.com</code> (without) share a listener, a client can establish a connection without presenting a certificate by using the SNI <code>b.example.com</code>, then send requests for <code>a.example.com</code> by naming it in the Host header.
+To protect HTTP resources in such a configuration, check the client certificate in the handlers serving them; see the <code>client_cert</code> and <code>client_cert_ca</code> methods of <a href="configure/access_control.html">Access Control</a>, and <a href="configure/proxy_directives.html#proxy.client-cert-headers"><code>proxy.client-cert-headers</code></a>.
+These methods can also be used to implement fine-grained authorization, based on the identity carried by the client certificate.
 </dd>
 <dt id="cipher-suite">cipher-suite:</dt>
 <dd>list of cipher suites to be passed to OpenSSL via SSL_CTX_set_cipher_list</dd>
@@ -450,7 +454,7 @@ Default is 4.
 <dt id="minimum-version">minimum-version:</dt>
 <dd>
 minimum protocol version, should be one of: <code>SSLv2</code>, <code>SSLv3</code>, <code>TLSv1</code>, <code>TLSv1.1</code>, <code>TLSv1.2</code>, <code>TLSv1.3</code>.
-Default is <code>TLSv1</code>.
+Default is <code>TLSv1.2</code>.
 </dd>
 <dt id="min-version">min-version:</dt>
 <dd>

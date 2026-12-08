@@ -59,6 +59,7 @@ enum {
     H2O_MRUBY_LIT_H2O_REMAINING_REPROCESSES,
     H2O_MRUBY_LIT_H2O_GET_RTT,
     H2O_MRUBY_LIT_H2O_IS_ECH,
+    H2O_MRUBY_LIT_H2O_GET_CLIENT_CERT_CHAIN,
     H2O_MRUBY_PROC_EACH_TO_ARRAY,
     H2O_MRUBY_PROC_APP_TO_FIBER,
 
@@ -169,6 +170,11 @@ struct st_h2o_mruby_generator_t {
     h2o_mruby_context_t *ctx;
     mrb_value rack_input;
     h2o_mruby_sender_t *sender;
+    /**
+     * the subrequest whose response is to be sent using the response shortcut, while the response has not started yet (i.e.,
+     * while `sender` is NULL)
+     */
+    struct st_mruby_subreq_t *shortcut_subreq;
     h2o_mruby_error_stream_t *error_stream;
     struct {
         mrb_value generator;
@@ -269,6 +275,7 @@ void h2o_mruby_sleep_init_context(h2o_mruby_shared_context_t *ctx);
 void h2o_mruby_middleware_init_context(h2o_mruby_shared_context_t *ctx);
 h2o_mruby_sender_t *h2o_mruby_middleware_sender_create(h2o_mruby_generator_t *generator, mrb_value body);
 h2o_mruby_send_response_callback_t h2o_mruby_middleware_get_send_response_callback(h2o_mruby_context_t *ctx, mrb_value resp);
+void h2o_mruby_middleware_dispose_shortcut_subreq(h2o_mruby_generator_t *generator);
 
 /* handler/mruby/channel.c */
 void h2o_mruby_channel_init_context(h2o_mruby_shared_context_t *ctx);

@@ -140,6 +140,57 @@ static h2o_iovec_t build_content_length(h2o_mem_pool_t *pool, size_t cl)
     return cl_buf;
 }
 
+/**
+ * appends the DER encoding of the certificate as a Structured Fields byte sequence (i.e., base64 delimited by colons)
+ */
+static void append_cert_as_sf_binary(h2o_mem_pool_t *pool, h2o_buffer_t **buf, X509 *cert)
+{
+    int der_len = i2d_X509(cert, NULL);
+    if (der_len <= 0)
+        h2o_fatal("failed to encode certificate");
+    unsigned char *der = h2o_mem_alloc_pool(pool, unsigned char, der_len), *p = der;
+    i2d_X509(cert, &p);
+
+    char *dst = h2o_buffer_reserve(buf, sizeof(", ::") - 1 + h2o_base64_encode_capacity(der_len)).base, *dst_start = dst;
+    if ((*buf)->size != 0) {
+        *dst++ = ',';
+        *dst++ = ' ';
+    }
+    *dst++ = ':';
+    dst += h2o_base64_encode(dst, der, der_len, 0);
+    *dst++ = ':';
+    (*buf)->size += dst - dst_start;
+}
+
+/**
+ * adds the header, the value of which is the list of the certificates in the range of the chain
+ */
+static void add_cert_list_header(h2o_mem_pool_t *pool, h2o_headers_t *headers, const h2o_token_t *token, STACK_OF(X509) * chain,
+                                 int start, int end)
+{
+    h2o_buffer_t *buf;
+    h2o_buffer_init(&buf, &h2o_socket_buffer_prototype);
+    for (int i = start; i < end; ++i)
+        append_cert_as_sf_binary(pool, &buf, sk_X509_value(chain, i));
+    h2o_add_header(pool, headers, token, NULL, buf->bytes, buf->size);
+    h2o_buffer_link_to_pool(buf, pool);
+}
+
+/**
+ * adds the Client-Cert (and Client-Cert-Chain) headers (RFC 9440) if the client has been authenticated
+ */
+static void add_client_cert_headers(h2o_req_t *req, h2o_headers_t *headers, int with_chain)
+{
+    STACK_OF(X509) *chain =
+        req->conn->callbacks->get_client_certificate != NULL ? req->conn->callbacks->get_client_certificate(req->conn) : NULL;
+    if (chain == NULL || sk_X509_num(chain) == 0)
+        return;
+
+    add_cert_list_header(&req->pool, headers, H2O_TOKEN_CLIENT_CERT, chain, 0, 1);
+    if (with_chain && sk_X509_num(chain) > 1)
+        add_cert_list_header(&req->pool, headers, H2O_TOKEN_CLIENT_CERT_CHAIN, chain, 1, sk_X509_num(chain));
+}
+
 static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h2o_headers_t *headers,
                           h2o_httpclient_properties_t *props, int keepalive, const char *upgrade_to, int use_proxy_protocol,
                           int *reprocess_if_too_early, h2o_url_t *origin)
@@ -152,13 +203,15 @@ static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h
     int preserve_x_forwarded_proto = req->conn->ctx->globalconf->proxy.preserve_x_forwarded_proto;
     int emit_x_forwarded_headers = req->conn->ctx->globalconf->proxy.emit_x_forwarded_headers;
     int emit_via_header = req->conn->ctx->globalconf->proxy.emit_via_header;
+    h2o_proxy_client_cert_headers_mode_t client_cert_headers =
+        req->overrides != NULL ? req->overrides->proxy_client_cert_headers : H2O_PROXY_CLIENT_CERT_HEADERS_EMIT;
 
     /* for x-f-f */
     if ((sslen = req->conn->callbacks->get_peername(req->conn, (void *)&ss)) != 0)
-        remote_addr_len = h2o_socket_getnumerichost((void *)&ss, sslen, remote_addr);
+        remote_addr_len = h2o_socket_getnumerichost((void *)&ss, sslen, 1, remote_addr);
 
     if (props->proxy_protocol != NULL && use_proxy_protocol) {
-        props->proxy_protocol->base = h2o_mem_alloc_pool(&req->pool, char, H2O_PROXY_HEADER_MAX_LENGTH);
+        props->proxy_protocol->base = h2o_mem_alloc_pool(&req->pool, char, H2O_PROXY_HEADER_MAX_LENGTH + 1);
         props->proxy_protocol->len = h2o_stringify_proxy_header(req->conn, props->proxy_protocol->base);
     }
 
@@ -233,6 +286,10 @@ static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h
                 } else if (token == H2O_TOKEN_EARLY_DATA) {
                     found_early_data = 1;
                     goto AddHeader;
+                } else if (token == H2O_TOKEN_CLIENT_CERT || token == H2O_TOKEN_CLIENT_CERT_CHAIN) {
+                    if (client_cert_headers != H2O_PROXY_CLIENT_CERT_HEADERS_PRESERVE)
+                        continue;
+                    goto AddHeader;
                 }
             }
             if (!preserve_x_forwarded_proto && h2o_lcstris(h->name->base, h->name->len, H2O_STRLIT("x-forwarded-proto")))
@@ -271,6 +328,9 @@ static void build_request(h2o_req_t *req, h2o_iovec_t *method, h2o_url_t *url, h
         if (xff_buf.len != 0)
             h2o_add_header(&req->pool, headers, H2O_TOKEN_X_FORWARDED_FOR, NULL, xff_buf.base, xff_buf.len);
     }
+    if (client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_EMIT ||
+        client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_EMIT_WITH_CHAIN)
+        add_client_cert_headers(req, headers, client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_EMIT_WITH_CHAIN);
     if (emit_via_header) {
         h2o_iovec_t added;
         added.base = h2o_mem_alloc_pool(&req->pool, char, sizeof("1.1 ") - 1 + req->input.authority.len);
@@ -348,16 +408,13 @@ static void do_send(struct rp_generator_t *self)
     if (self->last_content_before_send != NULL && vecs[0].len == self->sending.buf->size &&
         self->last_content_before_send->size == 0) {
         veccnt = vecs[0].len != 0 ? 1 : 0;
-        ststate = H2O_SEND_STATE_FINAL;
+        ststate = self->had_body_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL;
     } else {
         if (vecs[0].len == 0)
             return;
         veccnt = 1;
         ststate = H2O_SEND_STATE_IN_PROGRESS;
     }
-
-    if (self->had_body_error)
-        ststate = H2O_SEND_STATE_ERROR;
 
     /* Even when the piped sender is used, body bytes that were read together with the HTTP response headers are sent using the
      * buffer. As the amount of bytes available in the piped sender is calculated as `body_bytes_read - pipe_sender.bytes_sent`,
@@ -386,7 +443,7 @@ static void do_send_from_pipe(struct rp_generator_t *self)
 
     size_t len;
     if ((len = self->body_bytes_read - self->pipe_sender.bytes_sent) > H2O_PULL_SENDVEC_MAX_SIZE) {
-        if (send_state == H2O_SEND_STATE_FINAL)
+        if (!h2o_send_state_is_in_progress(send_state))
             send_state = H2O_SEND_STATE_IN_PROGRESS;
         len = H2O_PULL_SENDVEC_MAX_SIZE;
     }
@@ -473,6 +530,7 @@ static int on_body(h2o_httpclient_t *client, const char *errstr, h2o_header_t *t
 
 static int on_body_piped(h2o_httpclient_t *client, const char *errstr, h2o_header_t *trailers, size_t num_trailers)
 {
+    int generator_disposed = 0;
     struct rp_generator_t *self = client->data;
 
     self->body_bytes_read = client->bytes_read.body;
@@ -483,9 +541,14 @@ static int on_body_piped(h2o_httpclient_t *client, const char *errstr, h2o_heade
         self->src_req->res.trailers = (h2o_headers_t){trailers, num_trailers, num_trailers};
     }
 
-    if (errstr != NULL)
+    if (errstr != NULL) {
+        /* Call `on_body_on_close`. This function might dispose `self`, in which case `generator_disposed` would be set to true. */
+        self->generator_disposed = &generator_disposed;
         on_body_on_close(self, errstr);
-    if (!self->sending.inflight && !self->pipe_sender.inflight)
+        if (!generator_disposed)
+            self->generator_disposed = NULL;
+    }
+    if (!generator_disposed && !self->sending.inflight && !self->pipe_sender.inflight)
         do_send_from_pipe(self);
 
     return 0;
@@ -548,32 +611,20 @@ static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errs
 
     /* copy the response (note: all the headers must be copied; http1client discards the input once we return from this callback) */
     req->res.status = args->status;
+    req->res.content_length = args->content_length;
+    if (self->src_req->version < 0x200 && req->overrides != NULL && req->overrides->forward_close_connection &&
+        h2o_contains_token(args->connection.base, args->connection.len, H2O_STRLIT("close"), ','))
+        self->src_req->http1_is_persistent = 0;
     req->res.reason = h2o_strdup(&req->pool, args->msg.base, args->msg.len).base;
     for (i = 0; i != args->num_headers; ++i) {
         h2o_iovec_t value = args->headers[i].value;
         if (h2o_iovec_is_token(args->headers[i].name)) {
             const h2o_token_t *token = H2O_STRUCT_FROM_MEMBER(h2o_token_t, buf, args->headers[i].name);
-            if (token->flags.proxy_should_drop_for_res) {
-                if (token == H2O_TOKEN_CONNECTION && self->src_req->version < 0x200 && req->overrides != NULL &&
-                    req->overrides->forward_close_connection) {
-                    if (h2o_lcstris(args->headers[i].value.base, args->headers[i].value.len, H2O_STRLIT("close")))
-                        self->src_req->http1_is_persistent = 0;
-                }
+            /* the HTTP clients report content-length and connection through `args` */
+            assert(token != H2O_TOKEN_CONTENT_LENGTH && token != H2O_TOKEN_CONNECTION);
+            if (token->flags.proxy_should_drop_for_res)
                 continue;
-            }
-            if (token == H2O_TOKEN_CONTENT_LENGTH) {
-                if (req->res.content_length != SIZE_MAX ||
-                    (req->res.content_length = h2o_strtosize(args->headers[i].value.base, args->headers[i].value.len)) ==
-                        SIZE_MAX) {
-                    detach_client(self);
-                    h2o_req_log_error(req, "lib/core/proxy.c", "%s", "invalid response from upstream (malformed content-length)");
-                    h2o_send_error_502(req, "Gateway Error", "invalid response from upstream", 0);
-                    if (self->src_req->proceed_req != NULL)
-                        self->src_req->proceed_req(self->src_req, h2o_httpclient_error_io);
-                    return NULL;
-                }
-                goto Skip;
-            } else if (token == H2O_TOKEN_LOCATION) {
+            if (token == H2O_TOKEN_LOCATION) {
                 if (req->res_is_delegated && (300 <= args->status && args->status <= 399) && args->status != 304) {
                     detach_client(self);
                     h2o_iovec_t method = h2o_get_redirect_method(req->method, args->status);
@@ -623,7 +674,8 @@ static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errs
 
     /* extended CONNECT: adjust response based on the HTTP versions being used (TODO proper check of status code based on upstream
      * HTTP version) */
-    if (req->upgrade.base != NULL && (req->res.status == 101 || (200 <= req->res.status && req->res.status <= 299))) {
+    if (client->upgrade_to != NULL && req->upgrade.base != NULL &&
+        (req->res.status == 101 || (200 <= req->res.status && req->res.status <= 299))) {
         assert(req->is_tunnel_req);
         if (req->version < 0x200) {
             req->res.status = 101;
@@ -725,6 +777,54 @@ static int write_req(void *ctx, int is_end_stream)
     return client->write_req(client, chunk, is_end_stream);
 }
 
+/**
+ * Returns if the path, when resolved by the origin, climbs above where it starts. Origins differ in how they split the path: some
+ * split only at `/` (RFC 3986), others also at `%2F` as they decode the path first. Either way, empty segments are skipped and
+ * percent-encoded dots are recognized, as origins might merge slashes or decode such octets before resolving dot-segments.
+ */
+static int path_climbs_up(const char *path, size_t len, int split_at_encoded_slash)
+{
+    size_t depth = 0, seglen = 0, num_dots = 0;
+
+    for (size_t i = 0;; ++i) {
+        int ch = -1; /* -1 indicates separator */
+        if (i < len) {
+            unsigned char decoded;
+            ch = (unsigned char)path[i];
+            if (ch == '%' && i + 2 < len && h2o_hex_decode(&decoded, path + i + 1, 2) == 0) {
+                ch = decoded;
+                i += 2;
+                if (ch == '/' && !split_at_encoded_slash)
+                    ch = 0; /* neither a separator nor a dot */
+            }
+            if (ch == '/')
+                ch = -1;
+        }
+        if (ch != -1) {
+            ++seglen;
+            if (ch == '.')
+                ++num_dots;
+            continue;
+        }
+        /* end of segment */
+        if (seglen != 0 && !(seglen == 1 && num_dots == 1)) {
+            if (seglen == 2 && num_dots == 2) {
+                if (depth == 0)
+                    return 1;
+                --depth;
+            } else {
+                ++depth;
+            }
+        }
+        if (i >= len)
+            break;
+        seglen = 0;
+        num_dots = 0;
+    }
+
+    return 0;
+}
+
 static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *errstr, h2o_iovec_t *method, h2o_url_t *url,
                                          const h2o_header_t **headers, size_t *num_headers, h2o_iovec_t *body,
                                          h2o_httpclient_proceed_req_cb *proceed_req_cb, h2o_httpclient_properties_t *props,
@@ -756,6 +856,21 @@ static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *e
             req->authority = origin->authority;
         }
         h2o_iovec_t append = req->path;
+        /* The path is sent without normalization, below the path of the origin. Refuse paths that the origin might resolve to a
+         * location above that, e.g., due to dot-segments that went above root when the request was routed, or due to `%2F` being
+         * treated differently. A path not starting with `/` is also refused, as it is a remainder following `%2F` that delimited
+         * the matched path, which would be concatenated to the last segment of the path of the origin. */
+        if (!(origin->path.len == 1 && origin->path.base[0] == '/')) {
+            size_t pathlen = req->query_at != SIZE_MAX ? req->query_at : req->path.len;
+            if ((pathlen != 0 && req->path.base[0] != '/') || path_climbs_up(req->path.base, pathlen, 0) ||
+                path_climbs_up(req->path.base, pathlen, 1)) {
+                detach_client(self);
+                h2o_send_error_400(req, "Invalid Request", "Invalid Request", 0);
+                if (self->src_req->proceed_req != NULL)
+                    self->src_req->proceed_req(self->src_req, h2o_httpclient_error_refused_stream);
+                return NULL;
+            }
+        }
         if (origin->path.base[origin->path.len - 1] == '/' && append.base[0] == '/') {
             append.base += 1;
             append.len -= 1;
@@ -781,7 +896,9 @@ static h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *e
     *body = h2o_iovec_init(NULL, 0);
     *proceed_req_cb = NULL;
     self->req_done = 1;
-    if (self->src_req->entity.base != NULL) {
+    /* When an upgrade request is converted to an ordinary request (i.e., not tunneled), the bytes following the request headers are
+     * not part of the request; do not forward them. */
+    if (self->src_req->entity.base != NULL && !(req->is_tunnel_req && self->client->upgrade_to == NULL)) {
         *body = self->src_req->entity;
         if (self->src_req->proceed_req != NULL) {
             *proceed_req_cb = proceed_request;

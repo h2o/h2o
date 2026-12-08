@@ -153,6 +153,10 @@ static void call_proceed_req(struct st_h2o_http1client_t *client, const char *er
 
 static void on_error(struct st_h2o_http1client_t *client, const char *errstr)
 {
+    /* the connection cannot be reused, as the request or the response might have been transferred partially */
+    if (errstr != h2o_httpclient_error_is_eos)
+        client->_do_keepalive = 0;
+
     switch (client->state.res) {
     case STREAM_STATE_HEAD:
         call_on_head(client, errstr, NULL);
@@ -396,7 +400,10 @@ static void on_head(h2o_socket_t *sock, const char *err)
 #define MAX_HEADERS 100
     h2o_header_t *headers;
     h2o_iovec_t *header_names;
-    size_t msg_len, num_headers, i;
+    size_t msg_len, num_headers, content_length;
+    h2o_iovec_t connection;
+    enum { TE_NOT_FOUND, TE_IDENTITY, TE_CHUNKED } transfer_encoding;
+    int keepalive; /* 0: might, 1: do, -1: never */
     h2o_socket_cb reader;
 
     h2o_timer_unlink(&client->super._timeout);
@@ -422,9 +429,9 @@ static void on_head(h2o_socket_t *sock, const char *err)
         /* parse response */
         size_t inresplen = sock->input->size < H2O_MAX_RESPLEN ? sock->input->size : H2O_MAX_RESPLEN;
         struct phr_header src_headers[MAX_HEADERS];
-        num_headers = MAX_HEADERS;
+        size_t num_src_headers = MAX_HEADERS;
         rlen = phr_parse_response(sock->input->bytes, inresplen, &minor_version, &http_status, &msg, &msg_len, src_headers,
-                                  &num_headers, 0);
+                                  &num_src_headers, 0);
         switch (rlen) {
         case -1: /* error */
             on_error(client, h2o_httpclient_error_http1_parse_failed);
@@ -441,10 +448,16 @@ static void on_head(h2o_socket_t *sock, const char *err)
         client->super.bytes_read.header += rlen;
         client->super.bytes_read.total += rlen;
 
+        /* reset properties */
         version = 0x100 | (minor_version != 0);
+        keepalive = minor_version >= 1 ? 1 : 0;
+        num_headers = 0;
+        transfer_encoding = TE_NOT_FOUND;
+        content_length = SIZE_MAX;
+        connection = h2o_iovec_init(NULL, 0);
 
-        /* fill-in the headers */
-        for (i = 0; i != num_headers; ++i) {
+        /* copy headers, gathering framing information */
+        for (size_t i = 0; i != num_src_headers; ++i) {
             if (src_headers[i].name_len == 0) {
                 /* reject multiline header */
                 on_error(client, h2o_httpclient_error_http1_line_folding);
@@ -454,15 +467,67 @@ static void on_head(h2o_socket_t *sock, const char *err)
             char *orig_name = h2o_strdup(client->super.pool, src_headers[i].name, src_headers[i].name_len).base;
             h2o_strtolower((char *)src_headers[i].name, src_headers[i].name_len);
             token = h2o_lookup_token(src_headers[i].name, src_headers[i].name_len);
-            if (token != NULL) {
-                headers[i].name = (h2o_iovec_t *)&token->buf;
-            } else {
-                header_names[i] = h2o_iovec_init(src_headers[i].name, src_headers[i].name_len);
-                headers[i].name = &header_names[i];
+            if (token == H2O_TOKEN_TRANSFER_ENCODING) {
+                if (transfer_encoding != TE_NOT_FOUND) {
+                    on_error(client, h2o_httpclient_error_http1_unexpected_transfer_encoding);
+                    return;
+                }
+                if (h2o_memis(src_headers[i].value, src_headers[i].value_len, H2O_STRLIT("chunked"))) {
+                    transfer_encoding = TE_CHUNKED;
+                } else if (h2o_memis(src_headers[i].value, src_headers[i].value_len, H2O_STRLIT("identity"))) {
+                    transfer_encoding = TE_IDENTITY;
+                } else {
+                    on_error(client, h2o_httpclient_error_http1_unexpected_transfer_encoding);
+                    return;
+                }
+                /* RFC 9112 Section 6.1: transfer-encoding over HTTP/1.0 is faulty and MUST be closed */
+                if (version == 0x100)
+                    keepalive = -1;
+                continue;
+            } else if (token == H2O_TOKEN_CONTENT_LENGTH) {
+                /* Content-Length: invalid if it does not parse or if they contain contradicting values; duplicates are dropped */
+                size_t newly_parsed;
+                if ((newly_parsed = h2o_strtosize(src_headers[i].value, src_headers[i].value_len)) == SIZE_MAX ||
+                    (content_length != SIZE_MAX && content_length != newly_parsed)) {
+                    on_error(client, h2o_httpclient_error_invalid_content_length);
+                    return;
+                } else {
+                    content_length = newly_parsed;
+                }
+                continue;
+            } else if (token == H2O_TOKEN_CONNECTION) {
+                /* Connection: "keep-alive" is an opt-in; other tokens are suspicious and hence persistency is turned off. Multiple
+                 * fields are combined into one value. */
+                h2o_iovec_t value = h2o_iovec_init(src_headers[i].value, src_headers[i].value_len);
+                if (h2o_contains_token(value.base, value.len, H2O_STRLIT("keep-alive"), ',')) {
+                    if (keepalive >= 0)
+                        keepalive = 1;
+                } else {
+                    keepalive = -1;
+                }
+                connection = connection.base == NULL
+                                 ? value
+                                 : h2o_concat(client->super.pool, connection, h2o_iovec_init(H2O_STRLIT(", ")), value);
+                continue;
             }
-            headers[i].value = h2o_iovec_init(src_headers[i].value, src_headers[i].value_len);
-            headers[i].orig_name = orig_name;
-            headers[i].flags = (h2o_header_flags_t){0};
+            /* save the header */
+            h2o_header_t *header = headers + num_headers;
+            if (token != NULL) {
+                header->name = (h2o_iovec_t *)&token->buf;
+            } else {
+                header_names[num_headers] = h2o_iovec_init(src_headers[i].name, src_headers[i].name_len);
+                header->name = &header_names[num_headers];
+            }
+            header->value = h2o_iovec_init(src_headers[i].value, src_headers[i].value_len);
+            header->orig_name = orig_name;
+            header->flags = (h2o_header_flags_t){0};
+            ++num_headers;
+        }
+
+        /* if both transfer-encoding and content-length are bound, disable keepalive and drop the latter */
+        if (transfer_encoding != TE_NOT_FOUND && content_length != SIZE_MAX) {
+            keepalive = -1;
+            content_length = SIZE_MAX;
         }
 
         if (http_status == 101) {
@@ -507,38 +572,32 @@ static void on_head(h2o_socket_t *sock, const char *err)
     /* recognize hop-by-hop response headers */
     reader = on_body_until_close;
     if (!h2o_httpclient__tunnel_is_ready(&client->super, http_status, version)) {
-        client->_do_keepalive = minor_version >= 1;
-        for (i = 0; i != num_headers; ++i) {
-            if (headers[i].name == &H2O_TOKEN_CONNECTION->buf) {
-                if (h2o_contains_token(headers[i].value.base, headers[i].value.len, H2O_STRLIT("keep-alive"), ',')) {
-                    client->_do_keepalive = 1;
-                } else {
-                    client->_do_keepalive = 0;
-                }
-            } else if (headers[i].name == &H2O_TOKEN_TRANSFER_ENCODING->buf) {
-                if (h2o_memis(headers[i].value.base, headers[i].value.len, H2O_STRLIT("chunked"))) {
-                    /* precond: _body_decoder.chunked is zero-filled */
-                    client->_body_decoder.chunked.decoder.consume_trailer = 1;
-                    reader = on_body_chunked;
-                } else if (h2o_memis(headers[i].value.base, headers[i].value.len, H2O_STRLIT("identity"))) {
-                    /* continue */
-                } else {
-                    on_error(client, h2o_httpclient_error_http1_unexpected_transfer_encoding);
-                    return;
-                }
-            } else if (headers[i].name == &H2O_TOKEN_CONTENT_LENGTH->buf) {
-                if ((client->_body_decoder.content_length.bytesleft = h2o_strtosize(headers[i].value.base, headers[i].value.len)) ==
-                    SIZE_MAX) {
-                    on_error(client, h2o_httpclient_error_invalid_content_length);
-                    return;
-                }
-                if (reader != on_body_chunked)
+        if (http_status == 204 && !(transfer_encoding == TE_NOT_FOUND && content_length == SIZE_MAX)) {
+            /* 204 forbids use of t-e or c-l; if found, sanitize and close the connection */
+            keepalive = -1;
+        } else {
+            switch (transfer_encoding) {
+            case TE_CHUNKED:
+                /* precond: _body_decoder.chunked is zero-filled */
+                client->_body_decoder.chunked.decoder.consume_trailer = 1;
+                reader = on_body_chunked;
+                break;
+            case TE_IDENTITY:
+                break;
+            case TE_NOT_FOUND:
+                if (content_length != SIZE_MAX) {
+                    client->_body_decoder.content_length.bytesleft = content_length;
                     reader = on_body_content_length;
+                }
+                break;
             }
         }
-        /* Never pool a rejected CONNECT connection; it might contain optimistically forwarded tunnel data. */
-        if (client->super.upgrade_to == h2o_httpclient_upgrade_to_connect)
+        if (client->super.upgrade_to == h2o_httpclient_upgrade_to_connect) {
+            /* Never pool a rejected CONNECT connection; it might contain optimistically forwarded tunnel data. */
             client->_do_keepalive = 0;
+        } else {
+            client->_do_keepalive = keepalive == 1;
+        }
     }
 
     client->state.res = STREAM_STATE_BODY;
@@ -548,6 +607,9 @@ static void on_head(h2o_socket_t *sock, const char *err)
     if (client->_method_is_head || http_status == 204 || http_status == 304) {
         client->state.res = STREAM_STATE_CLOSED;
         client->super.timings.response_end_at = h2o_gettimeofday(client->super.ctx->loop);
+        /* as requests are not pipelined, bytes following the head belong to no response; do not reuse the connection */
+        if (sock->input->size > (size_t)rlen)
+            client->_do_keepalive = 0;
     } else {
         /* close the connection if impossible to determine the end of the response (RFC 7230 3.3.3) */
         if (reader == on_body_until_close)
@@ -561,6 +623,8 @@ static void on_head(h2o_socket_t *sock, const char *err)
         .headers = headers,
         .num_headers = num_headers,
         .header_requires_dup = 1,
+        .content_length = reader == on_body_content_length ? client->_body_decoder.content_length.bytesleft : SIZE_MAX,
+        .connection = connection,
     };
 #if USE_PIPE_READER
     /* If there is no less than 64KB of data to be read from the socket, offer the application the opportunity to use pipe for
@@ -759,7 +823,7 @@ static h2o_iovec_t build_request(struct st_h2o_http1client_t *client, h2o_iovec_
     h2o_iovec_t buf;
     size_t offset = 0;
 
-    buf.len = method.len + url->path.len + url->authority.len + 512;
+    buf.len = method.len + url->path.len + url->authority.len * 2 + 512; /* authority might be emitted twice (CONNECT) */
     buf.base = h2o_mem_alloc_pool(client->super.pool, char, buf.len);
 
 #define RESERVE(sz)                                                                                                                \

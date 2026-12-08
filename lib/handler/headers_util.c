@@ -37,7 +37,7 @@ static void filter_cookie(h2o_mem_pool_t *pool, char **base, size_t *len, h2o_he
     h2o_iovec_t iter = h2o_iovec_init(*base, *len), token_value;
     const char *token;
     size_t token_len;
-    char dst[*len * 2];
+    char *dst = h2o_mem_alloc_pool(pool, char, *len * 2);
     size_t dst_len = 0;
 
     do {
@@ -60,10 +60,7 @@ static void filter_cookie(h2o_mem_pool_t *pool, char **base, size_t *len, h2o_he
         }
     } while (1);
 
-    if (dst_len > *len)
-        *base = h2o_mem_alloc_pool(pool, *dst, dst_len);
-
-    memcpy(*base, dst, dst_len);
+    *base = dst;
     *len = dst_len;
 }
 
@@ -140,9 +137,14 @@ void h2o_headers_append_command(h2o_headers_command_t **cmds, int cmd, h2o_heade
         cnt = 0;
     }
 
+    /* `*cmds` might be shared with other levels or paths, therefore the commands including their args are copied, without
+     * modifying `*cmds` */
     new_cmds = h2o_mem_alloc_shared(NULL, (cnt + 2) * sizeof(*new_cmds), dispose_h2o_headers_command);
-    if (*cmds != NULL)
-        memcpy(new_cmds, *cmds, cnt * sizeof(*new_cmds));
+    for (i = 0; i != cnt; ++i) {
+        new_cmds[i] = (*cmds)[i];
+        new_cmds[i].args = h2o_mem_alloc(sizeof(*new_cmds[i].args) * new_cmds[i].num_args);
+        memcpy(new_cmds[i].args, (*cmds)[i].args, sizeof(*new_cmds[i].args) * new_cmds[i].num_args);
+    }
     new_cmds[cnt] = (h2o_headers_command_t){};
     new_cmds[cnt].cmd = cmd;
     new_cmds[cnt].when = when;
@@ -152,10 +154,8 @@ void h2o_headers_append_command(h2o_headers_command_t **cmds, int cmd, h2o_heade
     new_cmds[cnt].num_args = num_args;
     new_cmds[cnt + 1] = (h2o_headers_command_t){H2O_HEADERS_CMD_NULL};
 
-    if (*cmds != NULL) {
-        (*cmds)[0] = (h2o_headers_command_t){H2O_HEADERS_CMD_NULL};
+    if (*cmds != NULL)
         h2o_mem_release_shared(*cmds);
-    }
     *cmds = new_cmds;
 }
 

@@ -142,6 +142,14 @@ hosts:
       /on:
         file.dir: examples/doc_root
         file.dirlisting: on
+      /io-uring-on:
+        file.dir: examples/doc_root
+        file.dirlisting: off
+        file.io_uring: on
+      /io-uring-off:
+        file.dir: examples/doc_root
+        file.dirlisting: on
+        file.io_uring: off
     file.index: []
 EOT
 
@@ -155,6 +163,10 @@ EOT
     unlike $content, qr{examples}, "result should not include internal info";
     ($headers, $content) = $fetch->("/off/");
     like $headers, qr{^HTTP/1\.[0-9]+ 403 }s, "OFF returns 403";
+    ($headers, $content) = $fetch->("/io-uring-on/");
+    like $headers, qr{^HTTP/1\.[0-9]+ 403 }s, "file.io_uring: ON does not turn on dirlisting";
+    ($headers, $content) = $fetch->("/io-uring-off/");
+    like $headers, qr{^HTTP/1\.[0-9]+ 200 }s, "file.io_uring: OFF does not turn off dirlisting";
 };
 
 done_testing();

@@ -20,6 +20,7 @@ paths:
         deny { user_agent.match(/curl/i) && ! addr.start_with?("192.168.") }
         respond(503, {}, ["Service Unavailable"]) { addr == malicious_ip }
         redirect("https://example.com/", 301) { path =~ /moved/ }
+        deny { path.start_with?("/internal") && client_cert_ca != internal_ca }
         use Htpasswd.new("/path/to/.htpasswd", "realm") { path.start_with?("/admin") }
       }
     file.dir: /path/to/doc_root
@@ -40,6 +41,9 @@ In the example, the handler you get by calling <code>acl</code> method will do t
   </li>
   <li>
     otherwise, if the request path matches with the pattern <code>/moved/i</code>, this handler immediately redirects the client to <code>"https://example.com"</code> with <code>301</code> status code
+  </li>
+  <li>
+    otherwise, if the request path starts with <code>/internal</code> and the client certificate was not verified using the CA certificate <code>internal_ca</code> (in DER encoding), this handler immediately returns <code>403 Forbidden</code> response
   </li>
   <li>
     otherwise, if the request path starts with <code>/admin</code>, apply Basic Authentication to the request (for details of Basic Authentication, see <a href="configure/basic_auth.html">here</a>).
@@ -142,6 +146,27 @@ $ctx->{mruby_method}->(
 )->(sub {
 ?>
 <pre><code>addr(forwarded)</code></pre>
+? })
+
+<?
+$ctx->{mruby_method}->(
+    name    => "client_cert",
+    params  => [
+        { label => 'forwarded', desc => 'If true, returns the value of the Client-Cert header (RFC 9440) if it exists. As the header can be set by clients, it should be set to true only when H2O receives requests solely from TLS-terminating proxies that it trusts, and those proxies overwrite the header. Default value: false' },
+    ],
+    desc    => q{ Returns the DER encoding of the client certificate verified by H2O, or an empty string if the client has not been authenticated. },
+)->(sub {
+?>
+<pre><code>client_cert(forwarded)</code></pre>
+? })
+
+<?
+$ctx->{mruby_method}->(
+    name    => "client_cert_ca",
+    desc    => q{ Returns the DER encoding of the trust anchor (i.e., one of the certificates contained in the <a href="configure/base_directives.html#client-ca-file"><code>client-ca-file</code></a>) that was used for verifying the client certificate, or an empty string if the client has not been authenticated. },
+)->(sub {
+?>
+<pre><code>client_cert_ca()</code></pre>
 ? })
 
 <?

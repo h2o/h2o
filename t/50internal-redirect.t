@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use File::Temp qw(tempfile);
+use IO::Socket::INET;
 use Net::EmptyPort qw(check_port);
 use Digest::MD5 qw(md5_hex);
 use Test::More;
@@ -57,6 +58,38 @@ EOT
     doit($port1, $path_conf1, $port2, $path_conf2, sub {
         `curl --silent 'http://127.0.0.1:$port1/404'`;
     });
+};
+
+subtest 'request-target not starting with slash' => sub {
+    my $server = spawn_h2o(<< "EOT");
+hosts:
+  default:
+    paths:
+      /redirect:
+        redirect:
+          status: 302
+          internal: YES
+          url: /index.txt
+      /:
+        file.dir: t/assets/doc_root
+        error-doc:
+          status: [404, 405]
+          url: index.txt
+EOT
+    my $fetch = sub {
+        my ($method, $target, $host) = @_;
+        $host //= "127.0.0.1";
+        my $sock = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$server->{port}", Proto => "tcp")
+            or die "failed to connect to 127.0.0.1:$server->{port}:$!";
+        $sock->print("$method $target HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n");
+        do { local $/; <$sock> };
+    };
+    like $fetch->("GET", "404"), qr{^HTTP/1\.1 404 .*\r\n\r\nhello\n$}s, "redirect to a relative path";
+    like $fetch->("GET", "redirect"), qr{^HTTP/1\.1 200 .*\r\n\r\nhello\n$}s, "redirect to an absolute path";
+    # `OPTIONS *` and CONNECT have paths `*` and empty, being refused with 404 and 405 respectively. The error document is fetched by
+    # an internal redirect that retains the method, which is refused again; the status of the original response is retained.
+    like $fetch->("OPTIONS", "*"), qr{^HTTP/1\.1 404 }s, "OPTIONS *";
+    like $fetch->("CONNECT", "127.0.0.1:1", "127.0.0.1:1"), qr{^HTTP/1\.1 405 }s, "CONNECT";
 };
 
 done_testing;

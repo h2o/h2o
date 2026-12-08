@@ -476,7 +476,7 @@ static char *append_addr(char *pos, socklen_t (*cb)(h2o_conn_t *conn, struct soc
 
     if ((sslen = cb(conn, (void *)&ss)) == 0)
         goto Fail;
-    size_t l = h2o_socket_getnumerichost((void *)&ss, sslen, pos);
+    size_t l = h2o_socket_getnumerichost((void *)&ss, sslen, 1, pos);
     if (l == SIZE_MAX)
         goto Fail;
     pos += l;

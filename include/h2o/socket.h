@@ -272,6 +272,16 @@ extern __thread size_t h2o_socket_num_zerocopy_buffers_inflight;
  * boolean flag indicating if kTLS should be used (when preferable)
  */
 extern int h2o_socket_use_ktls;
+/**
+ * callback to be set to `ptls_openssl_verify_certificate_t::store_chain` of the picotls contexts used by TCP, for retaining the
+ * certificate of the peer (see `h2o_socket_get_peer_certificate`)
+ */
+extern ptls_openssl_store_chain_t h2o_socket_store_peer_certificate_ptls;
+/**
+ * callback to be registered using `SSL_CTX_set_cert_verify_callback`, that verifies the certificate chain of the peer and retains
+ * it (see `h2o_socket_get_peer_certificate`)
+ */
+int h2o_socket_verify_peer_certificate_ossl(X509_STORE_CTX *ctx, void *arg);
 
 extern const char h2o_socket_error_out_of_memory[];
 extern const char h2o_socket_error_io[];
@@ -408,6 +418,11 @@ const char *h2o_socket_get_ssl_cipher(h2o_socket_t *sock);
 int h2o_socket_get_ssl_cipher_bits(h2o_socket_t *sock);
 h2o_iovec_t h2o_socket_get_ssl_session_id(h2o_socket_t *sock);
 const char *h2o_socket_get_ssl_server_name(const h2o_socket_t *sock);
+/**
+ * returns the verified certificate chain of the peer without incrementing the reference counts, starting with the end-entity
+ * certificate and ending with the trust anchor, or NULL if the peer has not been authenticated
+ */
+STACK_OF(X509) * h2o_socket_get_peer_certificate(h2o_socket_t *sock);
 static h2o_iovec_t h2o_socket_log_ssl_protocol_version(h2o_socket_t *sock, h2o_mem_pool_t *pool);
 static h2o_iovec_t h2o_socket_log_ssl_session_reused(h2o_socket_t *sock, h2o_mem_pool_t *pool);
 static h2o_iovec_t h2o_socket_log_ssl_cipher(h2o_socket_t *sock, h2o_mem_pool_t *pool);
@@ -427,9 +442,10 @@ int h2o_socket_ssl_new_session_cb(SSL *s, SSL_SESSION *sess);
  */
 int h2o_socket_compare_address(struct sockaddr *x, struct sockaddr *y, int check_port);
 /**
- * getnameinfo (buf should be NI_MAXHOST in length), returns SIZE_MAX if failed
+ * getnameinfo (buf should be NI_MAXHOST in length), returns SIZE_MAX if failed; if `with_zone_id` is false, the zone ID of IPv6
+ * addresses (e.g., `%eth0`) is omitted
  */
-size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, char *buf);
+size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, int with_zone_id, char *buf);
 /**
  * returns the port number, or -1 if failed
  */

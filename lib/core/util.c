@@ -580,7 +580,7 @@ size_t h2o_stringify_proxy_header(h2o_conn_t *conn, char *buf)
     default:
         goto Unknown;
     }
-    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, dst)) == SIZE_MAX)
+    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, 0, dst)) == SIZE_MAX)
         goto Unknown;
     dst += strlen;
     *dst++ = ' ';
@@ -589,7 +589,7 @@ size_t h2o_stringify_proxy_header(h2o_conn_t *conn, char *buf)
 
     if ((sslen = conn->callbacks->get_sockname(conn, (void *)&ss)) == 0)
         goto Unknown;
-    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, dst)) == SIZE_MAX)
+    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, 0, dst)) == SIZE_MAX)
         goto Unknown;
     dst += strlen;
     *dst++ = ' ';
@@ -846,8 +846,8 @@ static void emit_server_timing_element(h2o_req_t *req, h2o_iovec_t *dst, const c
 void h2o_add_server_timing_header(h2o_req_t *req, int uses_trailer)
 {
     /* caller needs to make sure that trailers can be used */
-    if (0x101 <= req->version && req->version < 0x200)
-        assert(req->content_length == SIZE_MAX);
+    if (uses_trailer && 0x101 <= req->version && req->version < 0x200)
+        assert(req->res.content_length == SIZE_MAX);
 
     /* emit timings */
     h2o_iovec_t dst = {NULL};

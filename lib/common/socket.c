@@ -69,6 +69,12 @@ struct st_h2o_socket_ssl_t {
     SSL_CTX *ssl_ctx;
     SSL *ossl;
     ptls_t *ptls;
+    /**
+     * verified certificate chain of the peer (see `h2o_socket_verify_peer_certificate_ossl` and
+     * `h2o_socket_store_peer_certificate_ptls`). The chain is retained here, as neither picotls, BoringSSL, nor older versions of
+     * OpenSSL (before 1.1.0) and LibreSSL (before 3.5.0) provide a way to obtain the verified chain after the handshake.
+     */
+    STACK_OF(X509) * peer_certificate;
     enum {
         H2O_SOCKET_SSL_OFFLOAD_NONE,
         H2O_SOCKET_SSL_OFFLOAD_ON,
@@ -487,6 +493,10 @@ static void destroy_ssl(struct st_h2o_socket_ssl_t *ssl)
     if (ssl->ptls != NULL) {
         ptls_free(ssl->ptls);
         ssl->ptls = NULL;
+    }
+    if (ssl->peer_certificate != NULL) {
+        sk_X509_pop_free(ssl->peer_certificate, X509_free);
+        ssl->peer_certificate = NULL;
     }
     if (ssl->ossl != NULL) {
         if (!SSL_is_server(ssl->ossl)) {
@@ -1139,6 +1149,37 @@ const char *h2o_socket_get_ssl_server_name(const h2o_socket_t *sock)
     return NULL;
 }
 
+STACK_OF(X509) * h2o_socket_get_peer_certificate(h2o_socket_t *sock)
+{
+    return sock->ssl != NULL ? sock->ssl->peer_certificate : NULL;
+}
+
+/**
+ * retains the chain verified using `ctx`; returns a boolean indicating success
+ */
+static int store_peer_certificate(h2o_socket_t *sock, X509_STORE_CTX *ctx)
+{
+    assert(sock->ssl->peer_certificate == NULL);
+    return (sock->ssl->peer_certificate = X509_STORE_CTX_get1_chain(ctx)) != NULL;
+}
+
+int h2o_socket_verify_peer_certificate_ossl(X509_STORE_CTX *ctx, void *arg)
+{
+    if (X509_verify_cert(ctx) != 1)
+        return 0;
+    SSL *ssl = X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    return store_peer_certificate(BIO_get_data(SSL_get_rbio(ssl)), ctx);
+}
+
+static int on_store_peer_certificate_ptls(ptls_openssl_store_chain_t *self, ptls_t *tls, X509_STORE_CTX *ctx)
+{
+    if (ctx == NULL)
+        return 0;
+    return store_peer_certificate(*ptls_get_data_ptr(tls), ctx) ? 0 : PTLS_ERROR_NO_MEMORY;
+}
+
+ptls_openssl_store_chain_t h2o_socket_store_peer_certificate_ptls = {on_store_peer_certificate_ptls};
+
 int h2o_socket_can_tls_offload(h2o_socket_t *sock)
 {
     if (sock->ssl == NULL)
@@ -1372,14 +1413,22 @@ int h2o_socket_compare_address(struct sockaddr *x, struct sockaddr *y, int check
     return 0;
 }
 
-size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, char *buf)
+size_t h2o_socket_getnumerichost(const struct sockaddr *sa, socklen_t salen, int with_zone_id, char *buf)
 {
+    struct sockaddr_in6 sin6;
+
     if (sa->sa_family == AF_INET) {
         /* fast path for IPv4 addresses */
         struct sockaddr_in *sin = (void *)sa;
         uint32_t addr;
         addr = htonl(sin->sin_addr.s_addr);
         return sprintf(buf, "%d.%d.%d.%d", addr >> 24, (addr >> 16) & 255, (addr >> 8) & 255, addr & 255);
+    }
+
+    if (sa->sa_family == AF_INET6 && !with_zone_id) {
+        sin6 = *(const struct sockaddr_in6 *)sa;
+        sin6.sin6_scope_id = 0;
+        sa = (void *)&sin6;
     }
 
     if (getnameinfo(sa, salen, buf, NI_MAXHOST, NULL, 0, NI_NUMERICHOST) != 0)
@@ -1511,12 +1560,13 @@ static int on_async_resumption_new(SSL *ssl, SSL_SESSION *session)
     if ((len = i2d_SSL_SESSION(session, NULL)) <= 0)
         return 0;
     data.len = len;
-    data.base = alloca(data.len);
+    data.base = h2o_mem_alloc(data.len);
     p = (void *)data.base;
     i2d_SSL_SESSION(session, &p);
 
     id = SSL_SESSION_get_id(session, &id_len);
     resumption_new(sock, h2o_iovec_init(id, id_len), data);
+    free(data.base);
     return 0;
 }
 

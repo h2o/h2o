@@ -125,6 +125,7 @@ static void do_test_response_size_limit(size_t value_len, int expected_ret)
     uint8_t header_ack[H2O_HPACK_ENCODE_INT_MAX_LENGTH];
     size_t header_ack_len;
     uint64_t blocked_ref;
+    size_t content_length;
     const char *err_desc = NULL;
     int status;
 
@@ -143,8 +144,8 @@ static void do_test_response_size_limit(size_t value_len, int expected_ret)
     memset(p, 'a', value_len);
     p += value_len;
 
-    int ret = h2o_qpack_parse_response(&pool, dec, 0, &status, &headers, NULL, 0, &blocked_ref, &stats, header_ack, &header_ack_len,
-                                       src, p - src, &err_desc);
+    int ret = h2o_qpack_parse_response(&pool, dec, 0, &status, &headers, &content_length, NULL, 0, &blocked_ref, &stats, header_ack,
+                                       &header_ack_len, src, p - src, &err_desc);
     ok(ret == expected_ret);
     ok(err_desc == (expected_ret == 0 ? NULL : h2o_hpack_err_headers_too_long));
 

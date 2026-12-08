@@ -113,10 +113,13 @@ int h2o_hpack_parse_request(h2o_mem_pool_t *pool, h2o_hpack_decode_header_cb dec
                             h2o_headers_t *headers, int *pseudo_header_exists_map, size_t *content_length, h2o_iovec_t *expect,
                             h2o_iovec_t *datagram_flow_id, const uint8_t *src, size_t len, const char **err_desc);
 /**
- * Response parser that uses given callback as the decoder.
+ * Response parser that uses given callback as the decoder. As is the case with requests, the value of the content-length header
+ * field (or SIZE_MAX if absent) is returned through `content_length` rather than being included in `headers`. A duplicate or
+ * malformed content-length is reported as a soft error. When parsing trailers, `status` and `content_length` should be NULL, in
+ * which case pseudo-header fields are rejected and content-length is ignored.
  */
 int h2o_hpack_parse_response(h2o_mem_pool_t *pool, h2o_hpack_decode_header_cb decode_cb, void *decode_ctx, int *status,
-                             h2o_headers_t *headers, h2o_iovec_t *datagram_flow_id, const uint8_t *src, size_t len,
-                             const char **err_desc);
+                             h2o_headers_t *headers, size_t *content_length, h2o_iovec_t *datagram_flow_id, const uint8_t *src,
+                             size_t len, const char **err_desc);
 
 #endif

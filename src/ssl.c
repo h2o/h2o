@@ -1104,16 +1104,12 @@ void ssl_setup_session_resumption(SSL_CTX **contexts, size_t num_contexts, struc
         conf.cache.setup(contexts, num_contexts);
 
     if (quic_args != NULL) {
-        assert(num_contexts != 0);
         if (conf.ticket.update_thread == NULL)
             h2o_fatal("ticket-based encryption MUST be enabled when running QUIC");
         quic_is_clustered = quic_args->is_clustered;
     }
 
 #if H2O_USE_SESSION_TICKETS
-    if (num_contexts == 0)
-        return;
-
     if (startup_barrier != NULL) {
         h2o_barrier_add(startup_barrier, 1);
         session_tickets.barrier = startup_barrier;
