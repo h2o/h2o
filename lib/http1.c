@@ -203,6 +203,12 @@ static void clear_timeouts(struct st_h2o_http1_conn_t *conn)
     set_req_io_timeout(conn, 0, NULL);
 }
 
+static void on_delayed_cleanup(h2o_timer_t *entry)
+{
+    struct st_h2o_http1_conn_t *conn = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http1_conn_t, _timeout_entry, entry);
+    cleanup_connection(conn);
+}
+
 static void entity_read_do_send_error(struct st_h2o_http1_conn_t *conn, int status, size_t status_error_index, const char *reason,
                                       const char *body)
 {
@@ -217,8 +223,12 @@ static void entity_read_do_send_error(struct st_h2o_http1_conn_t *conn, int stat
         h2o_send_error_generic(&conn->req, status, reason, body, H2O_SEND_ERROR_HTTP1_CLOSE_CONNECTION);
     } else {
         conn->req.http1_is_persistent = 0;
-        if (conn->req.is_tunnel_req || conn->_ostr_final.state == OSTREAM_STATE_DONE)
-            cleanup_connection(conn);
+        /* The connection is closed using zero timeout, as this function might be called through `proceed_req` by the generator,
+         * which cannot be disposed while it is running. */
+        if (conn->req.is_tunnel_req || conn->_ostr_final.state == OSTREAM_STATE_DONE) {
+            conn->_timeout_entry.cb = on_delayed_cleanup;
+            h2o_timer_link(conn->super.ctx->loop, 0, &conn->_timeout_entry);
+        }
     }
 }
 

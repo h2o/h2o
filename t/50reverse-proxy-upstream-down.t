@@ -1,5 +1,6 @@
 use strict;
 use warnings;
+use File::Temp qw(tempdir);
 use Net::EmptyPort qw(check_port);
 use Test::More;
 use t::Util;
@@ -59,6 +60,25 @@ EOR
     for my $stream_id (1, 3) {
         like $output, qr{^stream:$stream_id\n.*?':status' => '502'}ms, "stream $stream_id";
     }
+};
+
+# Connecting to a unix socket that does not exist fails synchronously, i.e., the 502 response is generated from within the handler.
+subtest 'upgrade, connection failing synchronously' => sub {
+    my $sockpath = tempdir(CLEANUP => 1) . "/nonexistent.sock";
+    # a single thread is used so that the second request is not served by another thread while the first one is failing
+    my $server = spawn_h2o(<< "EOT");
+num-threads: 1
+hosts:
+  default:
+    paths:
+      /:
+        proxy.reverse.url: http://[unix:$sockpath]/
+EOT
+    my $port = $server->{port};
+    my $res = `curl --max-time 5 --silent --dump-header /dev/stderr -H 'Connection: upgrade' -H 'Upgrade: websocket' http://127.0.0.1:$port/ 2>&1 > /dev/null`;
+    like $res, qr{^HTTP/1\.1 502 }, "502 response";
+    $res = `curl --max-time 5 --silent --dump-header /dev/stderr http://127.0.0.1:$port/ 2>&1 > /dev/null`;
+    like $res, qr{^HTTP/1\.1 502 }, "server is alive";
 };
 
 done_testing();
