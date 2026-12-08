@@ -1061,9 +1061,10 @@ static void send_response_shortcutted(struct st_mruby_subreq_t *subreq)
     if (h2o_find_header(&generator->req->res.headers, H2O_TOKEN_DATE, -1) == -1)
         h2o_resp_add_date_header(generator->req);
 
-    /* setup body sender */
+    /* setup body sender, which takes over the ownership of subreq */
     h2o_mruby_sender_t *sender = create_sender(generator, subreq, mrb_nil_value());
     generator->sender = sender;
+    generator->shortcut_subreq = NULL;
     generator->super.proceed = sender->proceed;
 
     /* start sending response */
@@ -1079,6 +1080,7 @@ static int send_response_callback(h2o_mruby_generator_t *generator, mrb_int stat
 
     subreq->shortcut.response = generator;
     mrb_gc_register(generator->ctx->shared->mrb, resp); /* prevent request and subreq from being disposed */
+    generator->shortcut_subreq = subreq;
 
     if (subreq->state != INITIAL) {
         /* immediately start sending response, otherwise defer it until once receive data from upstream (subreq_ostream_send) */
@@ -1086,6 +1088,18 @@ static int send_response_callback(h2o_mruby_generator_t *generator, mrb_int stat
     }
 
     return 0;
+}
+
+void h2o_mruby_middleware_dispose_shortcut_subreq(h2o_mruby_generator_t *generator)
+{
+    struct st_mruby_subreq_t *subreq = generator->shortcut_subreq;
+
+    assert(subreq->shortcut.response == generator);
+    mrb_gc_unregister(generator->ctx->shared->mrb, subreq->refs.request);
+    subreq->shortcut.response = NULL;
+    generator->shortcut_subreq = NULL;
+
+    dispose_subreq(subreq);
 }
 
 h2o_mruby_send_response_callback_t h2o_mruby_middleware_get_send_response_callback(h2o_mruby_context_t *ctx, mrb_value resp)

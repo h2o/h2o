@@ -944,8 +944,11 @@ static void on_generator_dispose(void *_generator)
     if (generator->error_stream != NULL)
         generator->error_stream->generator = NULL;
 
-    if (generator->sender != NULL)
+    if (generator->sender != NULL) {
         generator->sender->dispose(generator);
+    } else if (generator->shortcut_subreq != NULL) {
+        h2o_mruby_middleware_dispose_shortcut_subreq(generator);
+    }
 }
 
 static int on_req(h2o_handler_t *_handler, h2o_req_t *req)
@@ -963,6 +966,7 @@ static int on_req(h2o_handler_t *_handler, h2o_req_t *req)
     generator->ctx = ctx;
     generator->rack_input = mrb_nil_value();
     generator->sender = NULL;
+    generator->shortcut_subreq = NULL;
 
     generator->error_stream = h2o_mem_alloc(sizeof(*generator->error_stream));
     generator->error_stream->ctx = ctx;
