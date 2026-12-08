@@ -296,6 +296,15 @@ struct st_h2o_http3_server_stream_t {
      */
     uint8_t req_streaming_eos_delivered : 1;
     /**
+     * if STOP_SENDING has been received while the request body is being streamed; the request is cancelled once the bytes that had
+     * been received by then are passed to the handler (see `on_send_stop`)
+     */
+    uint8_t send_stopped : 1;
+    /**
+     * if `send_stopped` is set, the offset up to which the request body had been received contiguously when STOP_SENDING was received
+     */
+    uint64_t recv_off_at_send_stop;
+    /**
      * buffer to hold the request body (or a chunk of, if in streaming mode), or CONNECT payload
      */
     h2o_buffer_t *req_body;
@@ -326,6 +335,7 @@ static void on_stream_destroy(quicly_stream_t *qs, quicly_error_t err);
 static void on_send_shift(quicly_stream_t *qs, size_t delta);
 static void on_send_emit(quicly_stream_t *qs, size_t off, void *_dst, size_t *len, int *wrote_all);
 static void on_send_stop(quicly_stream_t *qs, quicly_error_t err);
+static void handle_buffered_input(struct st_h2o_http3_server_stream_t *stream, int in_generator);
 static void on_receive(quicly_stream_t *qs, size_t off, const void *input, size_t len);
 static const quicly_stream_callbacks_t request_stream_callbacks = {on_stream_destroy, on_send_shift, on_send_emit,
                                                                    on_send_stop,      on_receive,    NULL},
@@ -1215,6 +1225,17 @@ static void on_send_stop(quicly_stream_t *qs, quicly_error_t err)
 {
     struct st_h2o_http3_server_stream_t *stream = qs->data;
 
+    /* If the request body is being streamed, cancel the request once the bytes that have been received are passed to the handler,
+     * as is done for resets. A peer might stop reading the response right after sending something that the handler needs, e.g.,
+     * CLOSE_WEBTRANSPORT_SESSION (draft-ietf-webtrans-http3, section 6). Until then, the response is discarded. */
+    if (stream->req.write_req.cb != NULL && stream->qpack_blocked_ref == 0) {
+        stream->send_stopped = 1;
+        stream->recv_off_at_send_stop = stream->quic->recvstate.data_off + quicly_recvstate_bytes_available(&stream->quic->recvstate);
+        if (!stream->read_blocked)
+            handle_buffered_input(stream, 0);
+        return;
+    }
+
     shutdown_stream(stream, H2O_HTTP3_ERROR_REQUEST_CANCELLED, err, 0, 0);
 }
 
@@ -1233,6 +1254,9 @@ static void handle_buffered_input(struct st_h2o_http3_server_stream_t *stream, i
        * c) all bytes are processed or read_blocked / qpack_blocked_ref is set synchronously - exit the loop. */
         size_t bytes_available = quicly_recvstate_bytes_available(&stream->quic->recvstate);
         assert(bytes_available <= stream->recvbuf.buf->size);
+        /* once STOP_SENDING has been received, bytes received after it are ignored */
+        if (stream->send_stopped && bytes_available > stream->recv_off_at_send_stop - stream->quic->recvstate.data_off)
+            bytes_available = stream->recv_off_at_send_stop - stream->quic->recvstate.data_off;
         if (bytes_available != 0) {
             const uint8_t *src = (const uint8_t *)stream->recvbuf.buf->bytes, *src_end = src + bytes_available;
             do {
@@ -1240,9 +1264,10 @@ static void handle_buffered_input(struct st_h2o_http3_server_stream_t *stream, i
                 const char *err_desc = NULL;
                 if ((err = stream->recvbuf.handle_input(stream, &src, src_end, in_generator, &err_desc)) != 0) {
                     if (err == H2O_HTTP3_ERROR_INCOMPLETE) {
-                        /* a reset might cut a frame short; it is handled below once the stream ends */
-                        if (!(quicly_recvstate_transfer_complete(&stream->quic->recvstate) &&
-                              stream->quic->recvstate.app_error_code == UINT64_MAX))
+                        /* a reset or STOP_SENDING might cut a frame short; it is handled below once the stream ends or the bytes
+                         * are passed to the handler */
+                        if (stream->send_stopped || !(quicly_recvstate_transfer_complete(&stream->quic->recvstate) &&
+                                                      stream->quic->recvstate.app_error_code == UINT64_MAX))
                             break;
                         err = H2O_HTTP3_ERROR_GENERAL_PROTOCOL;
                         err_desc = "incomplete frame";
@@ -1319,6 +1344,10 @@ static void handle_buffered_input(struct st_h2o_http3_server_stream_t *stream, i
             if (!h2o_linklist_is_linked(&stream->link))
                 h2o_linklist_insert(&conn->delayed_streams.req_streaming, &stream->link);
             request_run_delayed(conn);
+        } else if (stream->send_stopped) {
+            /* STOP_SENDING has been received; cancel the request, now that the request body received by then has been passed to
+             * the handler (see on_send_stop) */
+            shutdown_stream(stream, H2O_HTTP3_ERROR_REQUEST_CANCELLED, H2O_HTTP3_ERROR_REQUEST_CANCELLED, in_generator, 0);
         } else if (quicly_recvstate_transfer_complete(&stream->quic->recvstate)) {
             /* the stream has been reset; cancel the request, now that all the request body has been passed to the handler if it is
              * being streamed */
@@ -1381,6 +1410,9 @@ static void proceed_request_streaming(h2o_req_t *_req, const char *errstr)
 
     if (stream->req_streaming_eos_delivered) {
         close_request_streaming(stream);
+        /* STOP_SENDING has been received; cancel the request, now that the request body has been passed to the handler */
+        if (stream->send_stopped)
+            shutdown_stream(stream, H2O_HTTP3_ERROR_REQUEST_CANCELLED, H2O_HTTP3_ERROR_REQUEST_CANCELLED, 1, 0);
         return;
     }
 
@@ -1944,6 +1976,10 @@ static void do_send(h2o_ostream_t *_ostr, h2o_req_t *_req, h2o_sendvec_t *bufs, 
 
     stream->proceed_requested = 0;
 
+    /* the response is discarded while the request is waiting to be cancelled (see on_send_stop) */
+    if (stream->send_stopped)
+        return;
+
     switch (stream->state) {
     case H2O_HTTP3_SERVER_STREAM_STATE_SEND_HEADERS: {
         h2o_iovec_t datagram_flow_id;
@@ -2021,6 +2057,10 @@ static void do_send_informational(h2o_ostream_t *_ostr, h2o_req_t *_req)
 {
     struct st_h2o_http3_server_stream_t *stream = H2O_STRUCT_FROM_MEMBER(struct st_h2o_http3_server_stream_t, ostr_final, _ostr);
     assert(&stream->req == _req);
+
+    /* the response is discarded while the request is waiting to be cancelled (see on_send_stop) */
+    if (stream->send_stopped)
+        return;
 
     write_response(stream, h2o_iovec_init(NULL, 0));
 
@@ -2176,6 +2216,7 @@ static quicly_error_t stream_open_cb(quicly_stream_open_t *self, quicly_stream_t
     stream->qpack_blocked_ref = 0;
     stream->qpack_blocked_ever = 0;
     stream->req_streaming_eos_delivered = 0;
+    stream->send_stopped = 0;
     stream->datagram_flow_id = UINT64_MAX;
     stream->req_body = NULL;
     memset(&stream->stats, 0, sizeof(stream->stats));

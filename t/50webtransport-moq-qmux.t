@@ -445,6 +445,34 @@ subtest 'close reasons' => sub {
     }, "malformed capsule");
 };
 
+subtest 'STOP_SENDING right after CLOSE_WEBTRANSPORT_SESSION' => sub {
+    # the client may stop reading the session stream once it has sent CLOSE_WEBTRANSPORT_SESSION (draft-ietf-webtrans-http3,
+    # section 6); the two are sent together, so that h2o handles them at once
+    my ($client, $relay, $session_id) = open_session();
+    $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(42, "bye")), 1),
+        $client->stop_sending_frame($session_id, 0x170d7b68)); # WT_SESSION_GONE
+    ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+    is $relay->{close}{error}, 42, "with the application error code";
+    is $relay->{close}{reason}, "bye", "with the reason";
+    ok pump([$client, $relay], sub { defined $client->stream($session_id)->{reset} }), "session stream reset";
+    subtest 'without FIN' => sub {
+        my ($client, $relay, $session_id) = open_session();
+        $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(42, "bye"))),
+            $client->stop_sending_frame($session_id, 0x170d7b68));
+        ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+        is $relay->{close}{error}, 42, "with the application error code";
+        ok pump([$client, $relay], sub { defined $client->stream($session_id)->{reset} }), "session stream reset";
+    };
+    subtest 'sent after STOP_SENDING' => sub {
+        # bytes received after STOP_SENDING are not passed to the handler
+        my ($client, $relay, $session_id) = open_session();
+        $client->send($client->stop_sending_frame($session_id, 0x170d7b68),
+            $client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(42, "bye")), 1));
+        ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+        is $relay->{close}{error}, 0, "without the application error code";
+    };
+};
+
 subtest 'data after CLOSE_WEBTRANSPORT_SESSION' => sub {
     my ($client, $relay, $session_id) = open_session();
     $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(7, "bye") . "junk")));
