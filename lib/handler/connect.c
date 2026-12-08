@@ -839,6 +839,10 @@ static void udp_write_datagrams(h2o_req_t *_req, h2o_iovec_t *datagrams, size_t 
 {
     struct st_connect_generator_t *self = _req->write_req.ctx;
 
+    /* the socket might have been closed due to a read error or an I/O timeout */
+    if (self->socket_closed)
+        return;
+
     reset_io_timeout(self);
 
     for (size_t i = 0; i != num_datagrams; ++i)
