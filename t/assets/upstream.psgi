@@ -139,6 +139,7 @@ builder {
         return [
             200,
             [
+                defined $env->{HTTP_CONNECTION} ? ("x-request-connection" => $env->{HTTP_CONNECTION}) : (),
             ],
             [$env->{"REMOTE_PORT"} || ''],
         ];

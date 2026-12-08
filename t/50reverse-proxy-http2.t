@@ -137,14 +137,14 @@ subtest 'wrong content-length (too much data)' => sub {
     like $headers, qr{^content-length: 10\r$}im, 'content-length';
 
     # The http 2 client implementation in h2o raises a protocol error when it
-    # receives a data frame that would exceed the remaining content length.
+    # receives a data frame that would exceed the remaining content length,
+    # after forwarding the bytes up to the content length.
     #
     # The http 2 server in this test sends the response body in two data
     # frames, the first one fits, the second one does not.  The client will
-    # receive the content of the first data frame followed by a premature
-    # connection closure.
-    my $body = read_exactly($conn, 5);
-    is $body, "hello", 'body';
+    # receive the first 10 bytes followed by a connection closure.
+    my $body = read_exactly($conn, 10);
+    is $body, "hello worl", 'body';
     expect_eof($conn);
     close $conn;
 };

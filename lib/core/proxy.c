@@ -348,16 +348,13 @@ static void do_send(struct rp_generator_t *self)
     if (self->last_content_before_send != NULL && vecs[0].len == self->sending.buf->size &&
         self->last_content_before_send->size == 0) {
         veccnt = vecs[0].len != 0 ? 1 : 0;
-        ststate = H2O_SEND_STATE_FINAL;
+        ststate = self->had_body_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL;
     } else {
         if (vecs[0].len == 0)
             return;
         veccnt = 1;
         ststate = H2O_SEND_STATE_IN_PROGRESS;
     }
-
-    if (self->had_body_error)
-        ststate = H2O_SEND_STATE_ERROR;
 
     /* Even when the piped sender is used, body bytes that were read together with the HTTP response headers are sent using the
      * buffer. As the amount of bytes available in the piped sender is calculated as `body_bytes_read - pipe_sender.bytes_sent`,
@@ -386,7 +383,7 @@ static void do_send_from_pipe(struct rp_generator_t *self)
 
     size_t len;
     if ((len = self->body_bytes_read - self->pipe_sender.bytes_sent) > H2O_PULL_SENDVEC_MAX_SIZE) {
-        if (send_state == H2O_SEND_STATE_FINAL)
+        if (!h2o_send_state_is_in_progress(send_state))
             send_state = H2O_SEND_STATE_IN_PROGRESS;
         len = H2O_PULL_SENDVEC_MAX_SIZE;
     }
@@ -548,32 +545,20 @@ static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errs
 
     /* copy the response (note: all the headers must be copied; http1client discards the input once we return from this callback) */
     req->res.status = args->status;
+    req->res.content_length = args->content_length;
+    if (self->src_req->version < 0x200 && req->overrides != NULL && req->overrides->forward_close_connection &&
+        h2o_contains_token(args->connection.base, args->connection.len, H2O_STRLIT("close"), ','))
+        self->src_req->http1_is_persistent = 0;
     req->res.reason = h2o_strdup(&req->pool, args->msg.base, args->msg.len).base;
     for (i = 0; i != args->num_headers; ++i) {
         h2o_iovec_t value = args->headers[i].value;
         if (h2o_iovec_is_token(args->headers[i].name)) {
             const h2o_token_t *token = H2O_STRUCT_FROM_MEMBER(h2o_token_t, buf, args->headers[i].name);
-            if (token->flags.proxy_should_drop_for_res) {
-                if (token == H2O_TOKEN_CONNECTION && self->src_req->version < 0x200 && req->overrides != NULL &&
-                    req->overrides->forward_close_connection) {
-                    if (h2o_lcstris(args->headers[i].value.base, args->headers[i].value.len, H2O_STRLIT("close")))
-                        self->src_req->http1_is_persistent = 0;
-                }
+            /* the HTTP clients report content-length and connection through `args` */
+            assert(token != H2O_TOKEN_CONTENT_LENGTH && token != H2O_TOKEN_CONNECTION);
+            if (token->flags.proxy_should_drop_for_res)
                 continue;
-            }
-            if (token == H2O_TOKEN_CONTENT_LENGTH) {
-                if (req->res.content_length != SIZE_MAX ||
-                    (req->res.content_length = h2o_strtosize(args->headers[i].value.base, args->headers[i].value.len)) ==
-                        SIZE_MAX) {
-                    detach_client(self);
-                    h2o_req_log_error(req, "lib/core/proxy.c", "%s", "invalid response from upstream (malformed content-length)");
-                    h2o_send_error_502(req, "Gateway Error", "invalid response from upstream", 0);
-                    if (self->src_req->proceed_req != NULL)
-                        self->src_req->proceed_req(self->src_req, h2o_httpclient_error_io);
-                    return NULL;
-                }
-                goto Skip;
-            } else if (token == H2O_TOKEN_LOCATION) {
+            if (token == H2O_TOKEN_LOCATION) {
                 if (req->res_is_delegated && (300 <= args->status && args->status <= 399) && args->status != 304) {
                     detach_client(self);
                     h2o_iovec_t method = h2o_get_redirect_method(req->method, args->status);

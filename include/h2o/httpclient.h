@@ -88,6 +88,16 @@ typedef struct st_h2o_httpclient_on_head_t {
     h2o_header_t *headers;
     size_t num_headers;
     int header_requires_dup;
+    /**
+     * value of the content-length header field as decoded by the HTTP client, or SIZE_MAX if the header field is absent, if a
+     * tunnel is being established, or if the status is 204 (such responses cannot carry the header field; RFC 9110 Section 8.6)
+     */
+    size_t content_length;
+    /**
+     * value of the connection header field as decoded by the HTTP/1 client (multiple fields are combined), or {NULL, 0} if the
+     * header field is absent; HTTP/2 and HTTP/3 do not have the header field
+     */
+    h2o_iovec_t connection;
     struct {
         h2o_httpclient_forward_datagram_cb write_, *read_;
     } forward_datagram;

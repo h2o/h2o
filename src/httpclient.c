@@ -592,6 +592,10 @@ h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errstr, h2o
 
     print_status_line(args->version, args->status, args->msg);
     print_headers(args->headers, args->num_headers);
+    if (args->content_length != SIZE_MAX)
+        fprintf(stderr, "content-length: %zu\n", args->content_length);
+    if (args->connection.base != NULL)
+        fprintf(stderr, "connection: %.*s\n", (int)args->connection.len, args->connection.base);
     fprintf(stderr, "\n");
     fflush(stderr);
 
