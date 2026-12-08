@@ -1552,12 +1552,13 @@ static int on_async_resumption_new(SSL *ssl, SSL_SESSION *session)
     if ((len = i2d_SSL_SESSION(session, NULL)) <= 0)
         return 0;
     data.len = len;
-    data.base = alloca(data.len);
+    data.base = h2o_mem_alloc(data.len);
     p = (void *)data.base;
     i2d_SSL_SESSION(session, &p);
 
     id = SSL_SESSION_get_id(session, &id_len);
     resumption_new(sock, h2o_iovec_init(id, id_len), data);
+    free(data.base);
     return 0;
 }
 

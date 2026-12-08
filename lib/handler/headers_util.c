@@ -37,7 +37,7 @@ static void filter_cookie(h2o_mem_pool_t *pool, char **base, size_t *len, h2o_he
     h2o_iovec_t iter = h2o_iovec_init(*base, *len), token_value;
     const char *token;
     size_t token_len;
-    char dst[*len * 2];
+    char *dst = h2o_mem_alloc_pool(pool, char, *len * 2);
     size_t dst_len = 0;
 
     do {
@@ -60,10 +60,7 @@ static void filter_cookie(h2o_mem_pool_t *pool, char **base, size_t *len, h2o_he
         }
     } while (1);
 
-    if (dst_len > *len)
-        *base = h2o_mem_alloc_pool(pool, *dst, dst_len);
-
-    memcpy(*base, dst, dst_len);
+    *base = dst;
     *len = dst_len;
 }
 

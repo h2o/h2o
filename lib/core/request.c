@@ -71,16 +71,12 @@ static struct st_deferred_request_action_t *create_deferred_action(h2o_req_t *re
     return action;
 }
 
-static h2o_hostconf_t *find_hostconf(h2o_hostconf_t **hostconfs, h2o_iovec_t authority, uint16_t default_port,
+static h2o_hostconf_t *find_hostconf(h2o_mem_pool_t *pool, h2o_hostconf_t **hostconfs, h2o_iovec_t authority, uint16_t default_port,
                                      h2o_iovec_t *wildcard_match)
 {
     h2o_iovec_t hostname;
     uint16_t port;
     char *hostname_lc;
-
-    /* safe-guard for alloca */
-    if (authority.len >= 65536)
-        return NULL;
 
     /* extract the specified hostname and port */
     if (h2o_url_parse_hostport(authority.base, authority.len, &hostname, &port) == NULL)
@@ -89,7 +85,7 @@ static h2o_hostconf_t *find_hostconf(h2o_hostconf_t **hostconfs, h2o_iovec_t aut
         port = default_port;
 
     /* convert supplied hostname to lower-case */
-    hostname_lc = alloca(hostname.len);
+    hostname_lc = h2o_mem_alloc_pool(pool, char, hostname.len);
     h2o_strcopytolower(hostname_lc, hostname.base, hostname.len);
 
     do {
@@ -137,7 +133,7 @@ h2o_hostconf_t *h2o_req_setup(h2o_req_t *req)
     /* find the host context (or use the default if authority is missing or is of zero-length) */
     if (req->input.authority.len != 0) {
         if (req->conn->hosts[1] == NULL ||
-            (hostconf = find_hostconf(req->conn->hosts, req->input.authority, req->input.scheme->default_port,
+            (hostconf = find_hostconf(&req->pool, req->conn->hosts, req->input.authority, req->input.scheme->default_port,
                                       &req->authority_wildcard_match)) == NULL)
             hostconf = find_default_hostconf(req->conn->hosts);
     } else {
@@ -414,8 +410,8 @@ void h2o_delegate_request_deferred(h2o_req_t *req)
 static void process_resolved_request(h2o_req_t *req, h2o_hostconf_t **hosts)
 {
     h2o_hostconf_t *hostconf;
-    if (req->overrides == NULL &&
-        (hostconf = find_hostconf(hosts, req->authority, req->scheme->default_port, &req->authority_wildcard_match)) != NULL) {
+    if (req->overrides == NULL && (hostconf = find_hostconf(&req->pool, hosts, req->authority, req->scheme->default_port,
+                                                            &req->authority_wildcard_match)) != NULL) {
         setup_pathconf(req, hostconf);
         call_handlers(req, req->pathconf->handlers.entries);
         return;
