@@ -580,7 +580,7 @@ size_t h2o_stringify_proxy_header(h2o_conn_t *conn, char *buf)
     default:
         goto Unknown;
     }
-    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, dst)) == SIZE_MAX)
+    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, 0, dst)) == SIZE_MAX)
         goto Unknown;
     dst += strlen;
     *dst++ = ' ';
@@ -589,7 +589,7 @@ size_t h2o_stringify_proxy_header(h2o_conn_t *conn, char *buf)
 
     if ((sslen = conn->callbacks->get_sockname(conn, (void *)&ss)) == 0)
         goto Unknown;
-    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, dst)) == SIZE_MAX)
+    if ((strlen = h2o_socket_getnumerichost((void *)&ss, sslen, 0, dst)) == SIZE_MAX)
         goto Unknown;
     dst += strlen;
     *dst++ = ' ';
