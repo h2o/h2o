@@ -395,6 +395,30 @@ static void test_store_chain(void)
     X509_STORE_free(store);
 }
 
+static void test_raw_pubkey_verify_empty(void)
+{
+    BIO *bio = BIO_new_mem_buf(RSA_PRIVATE_KEY, (int)strlen(RSA_PRIVATE_KEY));
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    assert(pkey != NULL);
+    BIO_free(bio);
+
+    ptls_openssl_raw_pubkey_verify_certificate_t vc;
+    ptls_openssl_raw_pubkey_init_verify_certificate(&vc, pkey);
+    EVP_PKEY_free(pkey);
+
+    /* an empty client Certificate is passed to the verifier; it must be rejected rather than trigger an assertion failure */
+    ptls_t *tls = ptls_new(ctx, 1);
+    int (*verify_sign)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t) = NULL;
+    void *verify_data = NULL;
+    int ret = vc.super.cb(&vc.super, tls, NULL, &verify_sign, &verify_data, NULL, 0);
+    ok(ret == PTLS_ALERT_CERTIFICATE_REQUIRED);
+    ok(verify_sign == NULL);
+    ok(verify_data == NULL);
+
+    ptls_free(tls);
+    ptls_openssl_raw_pubkey_dispose_verify_certificate(&vc);
+}
+
 static int verify_cert_cb(int ok, X509_STORE_CTX *ctx)
 {
     /* ignore certificate verification errors */
@@ -662,6 +686,7 @@ int main(int argc, char **argv)
     subtest("ed25519-sign", test_ed25519_sign);
     subtest("cert-verify", test_cert_verify);
     subtest("store-chain", test_store_chain);
+    subtest("raw-pubkey-verify-empty", test_raw_pubkey_verify_empty);
     subtest("picotls", test_picotls);
 
     ctx = ctx_peer = &openssl_ctx_sha256only;
