@@ -44,7 +44,7 @@ run_with_curl($server, sub {
         [ "/abc?x=/../..", "/echo-request-uri/abc?x=/../.." ],
         [ "/sub/abc", "/echo-request-uri/abc" ],
         [ "/sub/../sub/abc", "/echo-request-uri/abc" ],
-        [ "/a%2fb/../abc", "/echo-request-uri/a%2fb/../abc" ],
+        [ "/a%2Fb/../abc", "/echo-request-uri/a%2Fb/../abc" ],
         [ "/a//b/../abc", "/echo-request-uri/a//b/../abc" ],
     ) {
         my ($path, $expected) = @$t;
@@ -116,7 +116,7 @@ hosts:
         proxy.reverse.url: http://127.0.0.1:$upstream_port/
 EOT
     # nothing to climb above; the path is forwarded as received
-    for my $path ("/echo-request-uri/../echo-request-uri/abc", "/echo-request-uri/a%2fb/../../abc", "/echo-request-uri//abc") {
+    for my $path ("/echo-request-uri/../echo-request-uri/abc", "/echo-request-uri/a%2Fb/../../abc", "/echo-request-uri//abc") {
         my $resp = `curl --silent --path-as-is --write-out '\n%{http_code}' 'http://127.0.0.1:$server->{port}$path'`;
         $resp =~ /\n(\d+)$/s
             or die "unexpected response: $resp";
