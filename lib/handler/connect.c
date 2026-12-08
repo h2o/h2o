@@ -675,6 +675,8 @@ static void tcp_on_connect(h2o_socket_t *_sock, const char *err)
         set_last_error(self, ERROR_CLASS_CONNECT, err);
         h2o_socket_close(self->sock);
         self->sock = NULL;
+        /* stop the connection attempt delay timer of the attempt that just failed */
+        h2o_timer_unlink(&self->eyeball_delay);
         try_connect(self);
         return;
     }
