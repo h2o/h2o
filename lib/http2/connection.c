@@ -714,7 +714,7 @@ static int handle_incoming_request(h2o_http2_conn_t *conn, h2o_http2_stream_t *s
     }
 
     /* handle expect: 100-continue */
-    if (expect.base != NULL) {
+    if (expect.base != NULL && stream->req_body.buf != NULL) {
         if (!h2o_lcstris(expect.base, expect.len, H2O_STRLIT("100-continue"))) {
             h2o_http2_stream_set_state(conn, stream, H2O_HTTP2_STREAM_STATE_REQ_PENDING);
             h2o_http2_stream_set_state(conn, stream, H2O_HTTP2_STREAM_STATE_SEND_HEADERS);
