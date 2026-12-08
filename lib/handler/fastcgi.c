@@ -296,6 +296,9 @@ static void append_params(h2o_req_t *req, iovec_vector_t *vecs, h2o_fastcgi_conf
             } else if (h->name == &H2O_TOKEN_COOKIE->buf) {
                 /* accumulate the length of the cookie, together with the separator */
                 cookie_length += h->value.len + 1;
+            } else if (memchr(h->name->base, '_', h->name->len) != NULL) {
+                /* Skip headers containing `_`, as they map to the same name as those using `-` (e.g., `x-real_ip` and `x-real-ip`),
+                 * and an intermediary that sets or removes the latter might forward the former as-is. */
             } else {
                 if (h->name == &H2O_TOKEN_EARLY_DATA->buf)
                     found_early_data = 1;
@@ -305,7 +308,16 @@ static void append_params(h2o_req_t *req, iovec_vector_t *vecs, h2o_fastcgi_conf
                     if (envname_is_headername(envname, h->name))
                         goto NextHeader;
                 }
-                char *dst = append_pair(&req->pool, vecs, NULL, h->name->len + sizeof("HTTP_") - 1, h->value.base, h->value.len);
+                /* headers having the same name are sent as one parameter, joining the values (RFC 3875 section 4.1.18) */
+                const h2o_header_t *h2;
+                for (h2 = req->headers.entries; h2 != h; ++h2)
+                    if (h2o_header_name_is_equal(h2, h))
+                        goto NextHeader;
+                h2o_iovec_t value = h->value;
+                for (h2 = h + 1; h2 != h_end; ++h2)
+                    if (h2o_header_name_is_equal(h2, h))
+                        value = h2o_concat(&req->pool, value, h2o_iovec_init(H2O_STRLIT(", ")), h2->value);
+                char *dst = append_pair(&req->pool, vecs, NULL, h->name->len + sizeof("HTTP_") - 1, value.base, value.len);
                 const char *src = h->name->base, *src_end = src + h->name->len;
                 *dst++ = 'H';
                 *dst++ = 'T';

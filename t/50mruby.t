@@ -345,6 +345,32 @@ EOT
     });
 };
 
+subtest "header-with-underscore" => sub {
+    my $server = spawn_h2o(<< "EOT");
+num-threads: 1
+hosts:
+  default:
+    paths:
+      /:
+        mruby.handler: |
+          Proc.new do |env|
+            [200, {}, [env["HTTP_X_REAL_IP"].to_s]]
+          end
+EOT
+    run_with_curl($server, sub {
+        my ($proto, $port, $curl) = @_;
+        my $fetch = sub {
+            my $opts = join " ", map { "-H '$_'" } @_;
+            my ($headers, $body) = run_prog("$curl --silent $opts --dump-header /dev/stderr $proto://127.0.0.1:$port/");
+            like $headers, qr{^HTTP/\S+ 200}is;
+            $body;
+        };
+        is $fetch->("x-real-ip: 192.0.2.1", "x-real_ip: 127.0.0.1"), "192.0.2.1", "hyphen first";
+        is $fetch->("x-real_ip: 127.0.0.1", "x-real-ip: 192.0.2.1"), "192.0.2.1", "underscore first";
+        is $fetch->("x-real_ip: 127.0.0.1"), "", "underscore only";
+    });
+};
+
 subtest "close-called" => sub {
     my $server = spawn_h2o(<< "EOT");
 num-threads: 1
