@@ -1511,9 +1511,8 @@ static void test_resume_sendrate(void)
     calc_resume_sendrate(&conn, &rate, &rtt);
     ok(rate == 0 && rtt == 0);
 
-    quicly_ratemeter_enter_cc_limited(&conn.egress.ratemeter, 0);
-    quicly_ratemeter_on_ack(&conn.egress.ratemeter, 1000, 1000, 0);
-    quicly_ratemeter_on_ack(&conn.egress.ratemeter, 1050, 51000, 1);
+    quicly_ratemeter_on_ack(&conn.egress.ratemeter, 1000, 1000, 0, 1);
+    quicly_ratemeter_on_ack(&conn.egress.ratemeter, 1050, 51000, 1, 2);
     for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
         conn.egress.loss.rtt.minimum = cases[i].minimum;
         calc_resume_sendrate(&conn, &rate, &rtt);
@@ -1558,6 +1557,111 @@ static void test_setup_connected_peers(quicly_conn_t **client, quicly_conn_t **s
     ok(quicly_get_state(*client) == QUICLY_STATE_CONNECTED);
     ok(quicly_get_state(*server) == QUICLY_STATE_CONNECTED);
     exchange_until_idle(*client, *server);
+}
+
+/**
+ * sends stream data from `src` to `dst`, returning the path ID of the DCID being used
+ */
+static uint64_t send_and_get_dcid_path_id(quicly_conn_t *src, quicly_conn_t *dst)
+{
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(src, &stream, 0) == 0);
+    ok(quicly_streambuf_egress_write(stream, "hello", 5) == 0);
+
+    quicly_address_t destaddr, srcaddr;
+    struct iovec datagrams[4];
+    uint8_t buf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(src, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    assert(num_datagrams != 0);
+
+    quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(datagrams) * 2];
+    size_t num_packets = decode_packets(decoded, datagrams, num_datagrams);
+    uint64_t path_id = decoded[0].cid.dest.plaintext.path_id;
+    for (size_t i = 0; i < num_packets; ++i)
+        ok(quicly_receive(dst, NULL, &fake_address.sa, decoded + i) == 0);
+
+    return path_id;
+}
+
+/**
+ * CID encryptor that wraps the default one, reporting `rotating_key_generation` as the generation of the key
+ */
+static quicly_cid_encryptor_t *rotating_inner;
+static uint64_t rotating_key_generation;
+
+static void rotating_encrypt_cid(quicly_cid_encryptor_t *self, quicly_cid_t *encrypted, void *stateless_reset_token,
+                                 const quicly_cid_plaintext_t *plaintext)
+{
+    rotating_inner->encrypt_cid(rotating_inner, encrypted, stateless_reset_token, plaintext);
+}
+
+static size_t rotating_decrypt_cid(quicly_cid_encryptor_t *self, quicly_cid_plaintext_t *plaintext, const void *encrypted,
+                                   size_t len)
+{
+    return rotating_inner->decrypt_cid(rotating_inner, plaintext, encrypted, len);
+}
+
+static int rotating_generate_stateless_reset_token(quicly_cid_encryptor_t *self, void *token, const void *cid)
+{
+    return rotating_inner->generate_stateless_reset_token(rotating_inner, token, cid);
+}
+
+static uint64_t rotating_get_key_generation(quicly_cid_encryptor_t *self)
+{
+    return rotating_key_generation;
+}
+
+static quicly_cid_encryptor_t rotating_encryptor = {rotating_encrypt_cid, rotating_decrypt_cid,
+                                                    rotating_generate_stateless_reset_token, rotating_get_key_generation};
+
+static void test_rotate_local_cids_upon_key_change(void)
+{
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+
+    /* the CIDs are rotated when the server sends packets, and the client switches to the new ones, whose sequence numbers start
+     * from the next one to be issued at the moment the key changes */
+    uint64_t first_new_sequence = server->super.local.cid_set.plaintext.path_id;
+    ++rotating_key_generation;
+    send_and_get_dcid_path_id(server, client);
+    exchange_until_idle(client, server);
+    ok(send_and_get_dcid_path_id(client, server) >= first_new_sequence);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
+static void test_rotate_local_cids_after_handshake(void)
+{
+    quicly_conn_t *client;
+    quicly_address_t dest, src;
+    struct iovec datagram;
+    uint8_t buf[quic_ctx.transport_params.max_udp_payload_size];
+    size_t num_datagrams = 1;
+
+    /* the key changes while the client has only the CID sent in the first flight */
+    ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) == 0);
+    ++rotating_key_generation;
+    ok(quicly_send(client, &dest, &src, &datagram, &num_datagrams, buf, sizeof(buf)) == 0);
+    ok(client->super.local.cid_set.retire_prior_to == 0);
+
+    quicly_free(client);
+}
+
+static void test_rotate_local_cids(void)
+{
+    quicly_cid_encryptor_t *orig_encryptor = quic_ctx.cid_encryptor;
+    rotating_inner = quicly_new_default_cid_encryptor(&ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
+                                                      ptls_iovec_init("rotate", 6));
+    quic_ctx.cid_encryptor = &rotating_encryptor;
+
+    subtest("upon-key-change", test_rotate_local_cids_upon_key_change);
+    subtest("after-handshake", test_rotate_local_cids_after_handshake);
+
+    quic_ctx.cid_encryptor = orig_encryptor;
+    quicly_free_default_cid_encryptor(rotating_inner);
 }
 
 static void test_cc_limited_drain_and_resume(void)
@@ -1682,6 +1786,15 @@ static size_t datagram_frame_amplification_send(quicly_conn_t *server, size_t nu
     return num_datagrams;
 }
 
+static size_t num_datagram_frames_received;
+
+static void on_receive_datagram_frame(quicly_receive_datagram_frame_t *self, quicly_conn_t *conn, ptls_iovec_t payload)
+{
+    ++num_datagram_frames_received;
+}
+
+static quicly_receive_datagram_frame_t receive_datagram_frame = {on_receive_datagram_frame};
+
 /* DATAGRAM frames are not congestion controlled, but a server that has not validated the client's address stops sending them once
  * the anti-amplification limit is reached. */
 static void test_datagram_frame_amplification_limit(void)
@@ -1692,6 +1805,9 @@ static void test_datagram_frame_amplification_limit(void)
     uint8_t buf[quic_ctx.transport_params.max_udp_payload_size];
     quicly_decoded_packet_t decoded;
     size_t num_datagrams = 1;
+
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receive_datagram_frame;
 
     /* the client's Initial reaches the server, but nothing the server sends is delivered back, so the address stays unvalidated */
     ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
@@ -1717,6 +1833,42 @@ static void test_datagram_frame_amplification_limit(void)
 
     quicly_free(client);
     quicly_free(server);
+    quic_ctx.transport_params.max_datagram_frame_size = 0;
+    quic_ctx.receive_datagram_frame = NULL;
+}
+
+/* DATAGRAM frames larger than the max_datagram_frame_size transport parameter of the peer are not sent, as are all DATAGRAM frames
+ * when the peer does not send the transport parameter (RFC 9221 Section 3). */
+static void test_datagram_frame_max_size(void)
+{
+    static uint8_t payload[1000];
+    quicly_conn_t *client, *server;
+
+    /* the peer does not support DATAGRAM frames */
+    test_setup_connected_peers(&client, &server);
+    quicly_send_datagram_frames(server, &(ptls_iovec_t){payload, 1}, 1);
+    transmit(server, client);
+    ok(server->super.stats.num_frames_sent.datagram == 0);
+    quicly_free(client);
+    quicly_free(server);
+
+    /* the peer accepts frames up to 1000 bytes, which carry up to 997 bytes of payload (1-byte type and 2-byte length) */
+    quic_ctx.transport_params.max_datagram_frame_size = 1000;
+    quic_ctx.receive_datagram_frame = &receive_datagram_frame;
+    num_datagram_frames_received = 0;
+    test_setup_connected_peers(&client, &server);
+    quicly_send_datagram_frames(server, &(ptls_iovec_t){payload, 997}, 1);
+    transmit(server, client);
+    ok(server->super.stats.num_frames_sent.datagram == 1);
+    ok(num_datagram_frames_received == 1);
+    quicly_send_datagram_frames(server, &(ptls_iovec_t){payload, 998}, 1);
+    transmit(server, client);
+    ok(server->super.stats.num_frames_sent.datagram == 1);
+    ok(num_datagram_frames_received == 1);
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.transport_params.max_datagram_frame_size = 0;
+    quic_ctx.receive_datagram_frame = NULL;
 }
 
 static quicly_error_t test_handle_stream_level_frame(quicly_conn_t *conn,
@@ -2225,6 +2377,28 @@ static void test_retransmit(void)
 
     quic_ctx.transport_params = orig;
     quic_ctx.generate_resumption_token = NULL;
+}
+
+/**
+ * Tests that requesting a resumption token is a no-op when the context has no `generate_resumption_token` callback.
+ */
+static void test_send_resumption_token_without_generator(void)
+{
+    quicly_conn_t *client, *server;
+    quicly_stats_t stats;
+
+    ok(quic_ctx.generate_resumption_token == NULL);
+    test_setup_connected_peers(&client, &server);
+
+    ok(quicly_send_resumption_token(server) == 0);
+    exchange_until_idle(client, server);
+    ok(quicly_get_state(client) == QUICLY_STATE_CONNECTED);
+    ok(quicly_get_state(server) == QUICLY_STATE_CONNECTED);
+    quicly_get_stats(server, &stats);
+    ok(stats.num_frames_sent.new_token == 0);
+
+    quicly_free(client);
+    quicly_free(server);
 }
 
 static void test_retransmit_max_stream_data_lower_window(void)
@@ -3382,6 +3556,82 @@ static void test_migration_during_handshake(void)
 }
 
 /**
+ * Calls `quicly_send` once, and delivers the datagrams being built to `dst` as being sent from `from`, unless `dst` is NULL. Returns
+ * the number of datagrams, along with the destination address and the size of each datagram.
+ */
+static size_t transmit_from(quicly_conn_t *src, quicly_conn_t *dst, struct sockaddr *from, quicly_address_t *destaddr,
+                            size_t *sizes)
+{
+    quicly_address_t srcaddr;
+    struct iovec datagrams[8];
+    uint8_t buf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(datagrams) * 4];
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+
+    ok(quicly_send(src, destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    for (size_t i = 0; i != num_datagrams; ++i)
+        sizes[i] = datagrams[i].iov_len;
+    if (dst != NULL && num_datagrams != 0) {
+        size_t num_decoded = decode_packets(decoded, datagrams, num_datagrams);
+        for (size_t i = 0; i != num_decoded; ++i) {
+            quicly_error_t ret = quicly_receive(dst, NULL, from, decoded + i);
+            ok(ret == 0 || ret == QUICLY_ERROR_PACKET_IGNORED);
+        }
+    }
+
+    return num_datagrams;
+}
+
+static void client_send_one_byte(quicly_conn_t *client)
+{
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
+}
+
+/**
+ * A peer that sends a small datagram from a spoofed address cannot make the server send more than `pre_validation_amplification_limit`
+ * times the amount to that address, throughout all the attempts of path validation.
+ */
+static void test_path_validation_spoofed(void)
+{
+    quicly_conn_t *client, *server;
+    struct sockaddr_in newaddr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(12345)};
+    quicly_address_t destaddr;
+    size_t sizes[8], num_datagrams;
+
+    test_setup_connected_peers(&client, &server);
+
+    /* client sends a small datagram, which reaches the server with the source address being spoofed */
+    client_send_one_byte(client);
+    num_datagrams = transmit_from(client, server, (void *)&newaddr, &destaddr, sizes);
+    ok(num_datagrams == 1);
+    ok(server->paths[1] != NULL);
+    ok(server->paths[1]->num_bytes.received == sizes[0]);
+    uint64_t budget = sizes[0] * quic_ctx.pre_validation_amplification_limit;
+    ok(budget < server->egress.max_udp_payload_size);
+
+    /* run the server until it gives up path validation, discarding everything it sends */
+    uint64_t bytes_sent_to_newaddr = 0;
+    for (size_t i = 0; server->paths[1] != NULL && i < 1000; ++i) {
+        int64_t timeout = quicly_get_first_timeout(server);
+        if (quic_now < timeout)
+            quic_now = timeout;
+        num_datagrams = transmit_from(server, NULL, NULL, &destaddr, sizes);
+        if (num_datagrams != 0 && compare_socket_address(&destaddr.sa, (void *)&newaddr) == 0) {
+            for (size_t j = 0; j != num_datagrams; ++j)
+                bytes_sent_to_newaddr += sizes[j];
+        }
+    }
+    ok(server->paths[1] == NULL);
+    ok(server->super.stats.num_paths.validation_failed == 1);
+    ok(0 < bytes_sent_to_newaddr && bytes_sent_to_newaddr <= budget);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
+/**
  * When a PATH_CHALLENGE is to be sent on a backup path at the moment the loss timer fires, the timer is handled when sending
  * packets on the primary path, rather than being consumed while sending the probe on the backup path.
  */
@@ -3564,6 +3814,7 @@ int main(int argc, char **argv)
     subtest("test-retry-aead", test_retry_aead);
     subtest("transport-parameters", test_transport_parameters);
     subtest("cid", test_cid);
+    subtest("rotate-local-cids", test_rotate_local_cids);
     subtest("simple", test_simple);
     subtest("stream-concurrency", test_stream_concurrency);
     subtest("lossy", test_lossy);
@@ -3580,6 +3831,7 @@ int main(int argc, char **argv)
     subtest("jumpstart", test_jumpstart);
     subtest("ack-for-unsent-pn", test_ack_for_unsent_pn);
     subtest("datagram-frame-amplification-limit", test_datagram_frame_amplification_limit);
+    subtest("datagram-frame-max-size", test_datagram_frame_max_size);
     subtest("frames-for-unopened-local-stream", test_frames_for_unopened_local_stream);
     subtest("frames-opening-peer-stream", test_frames_opening_peer_stream);
     subtest("ack-frequency", test_ack_frequency);
@@ -3591,6 +3843,7 @@ int main(int argc, char **argv)
     subtest("time-threshold-loss-in-recovery", test_time_threshold_loss_in_recovery);
 
     subtest("retransmit", test_retransmit);
+    subtest("send-resumption-token-without-generator", test_send_resumption_token_without_generator);
     subtest("retransmit-max-stream-data-lower-window", test_retransmit_max_stream_data_lower_window);
     subtest("stream-credit-growth", test_stream_credit_growth);
     subtest("data-credit-growth", test_data_credit_growth);
@@ -3621,6 +3874,7 @@ int main(int argc, char **argv)
     subtest("lower-receive-window", test_lower_receive_window);
     subtest("state-exhaustion", test_state_exhaustion);
     subtest("migration-during-handshake", test_migration_during_handshake);
+    subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
 
     subtest("stats-foreach", test_stats_foreach);

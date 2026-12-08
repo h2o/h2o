@@ -2057,13 +2057,15 @@ static int verify_raw_cert(ptls_verify_certificate_t *_self, ptls_t *tls, const 
                            ptls_iovec_t *certs, size_t num_certs)
 {
     ptls_openssl_raw_pubkey_verify_certificate_t *self = (ptls_openssl_raw_pubkey_verify_certificate_t *)_self;
-    int ret = PTLS_ALERT_BAD_CERTIFICATE;
     ptls_iovec_t expected_pubkey = {0};
+    int ret = 0;
 
-    assert(num_certs != 0);
-
-    if (num_certs != 1)
+    if (num_certs != 1) {
+        /* clients might send an empty Certificate message to refuse authenticating themselves; servers are forbidden to, and that
+         * is enforced in lib/picotls.c */
+        ret = num_certs == 0 ? PTLS_ALERT_CERTIFICATE_REQUIRED : PTLS_ALERT_BAD_CERTIFICATE;
         goto Exit;
+    }
 
     int r = i2d_PUBKEY(self->expected_pubkey, &expected_pubkey.base);
     if (r <= 0) {
@@ -2072,11 +2074,10 @@ static int verify_raw_cert(ptls_verify_certificate_t *_self, ptls_t *tls, const 
     }
 
     expected_pubkey.len = r;
-    if (certs[0].len != expected_pubkey.len)
+    if (certs[0].len != expected_pubkey.len || !ptls_mem_equal(expected_pubkey.base, certs[0].base, certs[0].len)) {
+        ret = PTLS_ALERT_BAD_CERTIFICATE;
         goto Exit;
-
-    if (!ptls_mem_equal(expected_pubkey.base, certs[0].base, certs[0].len))
-        goto Exit;
+    }
 
     EVP_PKEY_up_ref(self->expected_pubkey);
     *verify_data = self->expected_pubkey;
