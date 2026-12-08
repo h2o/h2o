@@ -263,10 +263,35 @@ void test_build_destination_escaping(void)
     h2o_mem_clear_pool(&req.pool);
 }
 
+static void test_stringify_duration(void)
+{
+    static const struct {
+        int64_t usec;
+        const char *expected;
+    } tests[] = {
+        {0, "dur=0"},
+        {1, "dur=0.001"},
+        {1500, "dur=1.5"},
+        {123456, "dur=123.456"},
+        {-1, "dur=-0.001"},
+        {-1500, "dur=-1.5"},
+        {-1000, "dur=-1"},
+        {-250000, "dur=-250"},
+        {INT64_MAX, "dur=9223372036854775.807"},
+        {INT64_MIN, "dur=-9223372036854775.808"},
+    };
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        char buf[sizeof(SERVER_TIMING_DURATION_LONGEST_STR)];
+        size_t len = stringify_duration(buf, tests[i].usec);
+        ok(h2o_memis(buf, len, tests[i].expected, strlen(tests[i].expected)));
+    }
+}
+
 void test_lib__core__util_c()
 {
     subtest("parse_proxy_line", test_parse_proxy_line);
     subtest("extract_push_path_from_link_header", test_extract_push_path_from_link_header);
     subtest("test_build_destination", test_build_destination);
     subtest("test_build_destination_escaping", test_build_destination_escaping);
+    subtest("stringify_duration", test_stringify_duration);
 }

@@ -520,10 +520,16 @@ Fail:
         int64_t delta_usec;                                                                                                        \
         if (!h2o_time_compute_##name(req, &delta_usec))                                                                            \
             goto EmitNull;                                                                                                         \
-        int32_t delta_sec = (int32_t)(delta_usec / (1000 * 1000));                                                                 \
+        const char *sign = "";                                                                                                     \
+        if (delta_usec < 0) {                                                                                                      \
+            sign = "-";                                                                                                            \
+            delta_usec = -delta_usec;                                                                                              \
+        }                                                                                                                          \
+        /* unsigned, as the absolute value of a difference of 32-bit seconds (`h2o_timeval_subtract`) can be 2^31 */               \
+        uint32_t delta_sec = (uint32_t)(delta_usec / (1000 * 1000));                                                               \
         delta_usec -= ((int64_t)delta_sec * (1000 * 1000));                                                                        \
         RESERVE(sizeof(H2O_INT32_LONGEST_STR ".999999") - 1);                                                                      \
-        pos += sprintf(pos, "%" PRId32, delta_sec);                                                                                \
+        pos += sprintf(pos, "%s%" PRIu32, sign, delta_sec);                                                                        \
         if (delta_usec != 0) {                                                                                                     \
             int i;                                                                                                                 \
             *pos++ = '.';                                                                                                          \

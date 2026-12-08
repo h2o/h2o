@@ -538,6 +538,7 @@ SET(UNIT_TEST_SOURCE_FILES
     t/00unit/lib/common/absprio.c
     t/00unit/lib/core/config.c
     t/00unit/lib/core/headers.c
+    t/00unit/lib/core/logconf.c
     t/00unit/lib/core/proxy.c
     t/00unit/lib/core/util.c
     t/00unit/lib/handler/compress.c
