@@ -292,7 +292,7 @@ sub spawn_h2o {
     );
 
     if (!$disable_quic) {
-        $quic_port = empty_port({ host => "0.0.0.0", proto => "tcp" });
+        $quic_port = empty_port({ host => "0.0.0.0", proto => "udp" });
         push @all_ports, {
             port => $quic_port,
             proto => 'udp',
