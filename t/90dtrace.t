@@ -4,6 +4,7 @@ use Digest::MD5 qw(md5_hex);
 use File::Temp qw(tempdir);
 use POSIX ":sys_wait_h";
 use Test::More;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 use t::Util;
 
 check_dtrace_availability();
@@ -25,6 +26,13 @@ hosts:
 EOT
 });
 
+# On Linux, read the growing trace file directly so startup reads cannot block.
+my $trace_fh;
+if ($^O eq 'linux') {
+    open $trace_fh, '+>', "$tempdir/trace.out"
+        or die "failed to create trace file: $!";
+}
+
 # spawn bpftrace
 my $tracer_pid = fork;
 die "fork(2) failed:$!"
@@ -35,7 +43,16 @@ if ($tracer_pid == 0) {
     open STDOUT, ">", "$tempdir/trace.out"
         or die "failed to create temporary file:$tempdir/trace.out:$!";
     if ($^O eq 'linux') {
+        close $trace_fh;
         exec qw(bpftrace -v -B none -p), $server->{pid}, "-e", <<'EOT';
+/* bpftrace runs BEGIN before attaching probes. It prints interval events only
+ * once it starts polling, after all probes are attached. */
+interval:ms:100 /!@ready/ {
+    @ready = 1;
+    printf("h2o trace ready\n");
+}
+END { clear(@ready); }
+
 /* arg2: unsigned int
  * Workarond for an issue that bpftrace always grabs 64-bit integer from memory regardless of
  * the datatype declared in h2o-probes.d. Ignore the upper bits by masking. */
@@ -89,15 +106,35 @@ EOT
     }
 }
 
-# wait until bpftrace and the trace log becomes ready
+# Wait for bpftrace to attach before sending the first request.
 my $read_trace;
-$read_trace = get_tracer($tracer_pid, "$tempdir/trace.out");
 if ($^O eq 'linux') {
-    while ($read_trace->() eq '') {
-        sleep 1;
+    $read_trace = sub {
+        my $len = sysread $trace_fh, my $bytes, 1048576;
+        die "failed to read trace file: $!\n" unless defined $len;
+        if (!$len && waitpid($tracer_pid, WNOHANG) == $tracer_pid) {
+            die "bpftrace exited (wait status $?)\n";
+        }
+        return $bytes;
+    };
+
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + 30;
+    my $startup = '';
+    while (1) {
+        $startup .= $read_trace->();
+        last if $startup =~ /^h2o trace ready\n/m;
+        if (clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+            kill 'KILL', $tracer_pid;
+            waitpid($tracer_pid, 0);
+            diag $startup if length $startup;
+            die "timed out waiting for bpftrace to attach probes\n";
+        }
+        Time::HiRes::sleep(0.1);
     }
+} else {
+    $read_trace = get_tracer($tracer_pid, "$tempdir/trace.out");
+    sleep 1;
 }
-sleep 1;
 
 run_with_curl($server, sub {
     my ($proto, $port, $cmd, $http_ver) = @_;
