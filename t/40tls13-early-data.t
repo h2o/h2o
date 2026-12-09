@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use File::Temp qw(tempdir);
+use POSIX ();
 use Net::EmptyPort qw(check_port);
 use Test::Requires qw(Plack::Runner Starlet);
 use Test::More;
@@ -13,21 +14,26 @@ my $upstream_port = empty_port();
 subtest "http/1" => sub {
     my $fetch = sub {
         my ($server, $path, $send_count) = @_;
-        my $cmd = "exec @{[bindir]}/picotls/cli -I -s $tempdir/session -e 127.0.0.1 $server->{tls_port} > $tempdir/resp.txt";
-        open my $fh, "|-", $cmd
-            or die "failed to invoke command:$cmd:$!";
-        autoflush $fh 1;
-        for (my $i = 0; $i < $send_count; ++$i) {
-            sleep 0.5
-                if $i != 0;
-            print $fh <<"EOT";
+        my $build_req = sub {
+            my $i = shift;
+            <<"EOT";
 GET $path HTTP/1.1\r
 Host: 127.0.0.1:$server->{tls_port}\r
 Connection: @{[$i + 1 == $send_count ? "close" : "keep-alive"]}\r
 \r
 EOT
+        };
+        my $prev_session = read_session();
+        my ($pid, $fh) = spawn_cli($server, $build_req->(0));
+        for (my $i = 1; $i < $send_count; ++$i) {
+            wait_handshake($prev_session)
+                if $i == 1;
+            # keep the original pacing; with sleep=1, the request arrives while the previous one is still at the upstream
+            sleep 0.5;
+            print $fh $build_req->($i);
         }
         close $fh;
+        while (waitpid($pid, 0) != $pid) {}
         open $fh, "<", "$tempdir/resp.txt"
             or die "failed to open file:$tempdir/resp.txt:$!";
         do { local $/; <$fh> };
@@ -46,10 +52,6 @@ EOT
 subtest "http/2" => sub {
     my $fetch = sub {
         my ($server, $path) = @_;
-        my $cmd = "exec @{[bindir]}/picotls/cli -I -s $tempdir/session -e 127.0.0.1 $server->{tls_port} > $tempdir/resp.txt";
-        my $pid = open my $child_in, "|-", $cmd
-            or die "failed to invoke command:$cmd:$!";
-        autoflush $child_in 1;
         # send request
         my $hpack_str = sub { chr(length $_[0]) . $_[0] };
         my $hpack_hdr = sub { "\x10" . $hpack_str->($_[0]) . $hpack_str->($_[1]) };
@@ -59,11 +61,11 @@ subtest "http/2" => sub {
             $hpack_hdr->(":authority", "127.0.0.1"),
             $hpack_hdr->(":path", $path),
         );
-        syswrite $child_in, join '', (
+        my ($pid, $child_in) = spawn_cli($server, join '', (
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",                             # preface
             "\x00\x00\x00\x04\x00\x00\x00\x00\x00",                         # SETTINGS
             "\x00\x00@{[chr length $hpack]}\x01\x05\x00\x00\x00\x01$hpack", # HEADERS
-        );
+        ));
 
         while (waitpid($pid, 0) != $pid) {}
 
@@ -137,6 +139,48 @@ EOT
     };
 }
 
+
+# Starts picotls-cli with `$first` already in its stdin. The client then sends it as early data in the same write as ClientHello.
+# If the client started first, it could send ClientHello alone, and h2o could read the early data together with ClientFinished.
+sub spawn_cli {
+    my ($server, $first) = @_;
+    pipe my $child_in, my $parent_out
+        or die "pipe failed:$!";
+    autoflush $parent_out 1;
+    print $parent_out $first;
+    my $pid = fork;
+    die "fork failed:$!"
+        unless defined $pid;
+    if ($pid == 0) {
+        close $parent_out;
+        open STDIN, "<&", $child_in
+            or do { print STDERR "failed to redirect STDIN:$!\n"; POSIX::_exit(127) };
+        open STDOUT, ">", "$tempdir/resp.txt"
+            or do { print STDERR "failed to redirect STDOUT:$!\n"; POSIX::_exit(127) };
+        exec("@{[bindir]}/picotls/cli", "-I", "-s", "$tempdir/session", "-e", "127.0.0.1", $server->{tls_port})
+            or POSIX::_exit(127);
+    }
+    close $child_in;
+    ($pid, $parent_out);
+}
+
+sub read_session {
+    open my $fh, "<", "$tempdir/session"
+        or return "";
+    do { local $/; <$fh> };
+}
+
+# picotls-cli saves the session ticket received after completing the handshake. Wait for it, so that the next request is sent after
+# ClientFinished rather than as early data.
+sub wait_handshake {
+    my $prev = shift;
+    for (1 .. 1000) {
+        my $cur = read_session();
+        return if $cur ne "" && $cur ne $prev;
+        sleep 0.01;
+    }
+    die "picotls-cli did not save a new session ticket within 10 seconds";
+}
 
 sub spawn_plack_server {
     my ($sleep_secs, $port, @options) = @_;
