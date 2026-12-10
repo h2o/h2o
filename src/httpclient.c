@@ -667,6 +667,11 @@ h2o_httpclient_head_cb on_connect(h2o_httpclient_t *client, const char *errstr, 
             h2o_add_header(client->pool, &headers_vec, H2O_TOKEN_TRANSFER_ENCODING, NULL, H2O_STRLIT("chunked"));
         }
         *proceed_req_cb = input_proceed_request;
+        /* The initial body is in flight until `proceed_req` is called, and `write_req` must not be called before that. Stop
+         * reading until then; `input_proceed_request` resumes. */
+        h2o_socket_read_stop(input.sock);
+        if (udp_sock != NULL)
+            h2o_socket_read_stop(udp_sock);
         if (input.sock->input->size != 0) {
             body->len = input.sock->input->size;
             body->base = h2o_mem_alloc_pool(client->pool, char, body->len);
