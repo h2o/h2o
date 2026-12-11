@@ -515,6 +515,16 @@ void h2o_replay_request_deferred(h2o_req_t *req)
     create_deferred_action(req, sizeof(struct st_deferred_request_action_t), on_replay_request_cb);
 }
 
+static int response_establishes_tunnel(h2o_req_t *req)
+{
+    if (!req->is_tunnel_req)
+        return 0;
+    /* an HTTP/1 Upgrade request switches on 101 (RFC 9110 Section 7.8), CONNECT on any 2xx (RFC 9110 Section 9.3.6) */
+    if (req->upgrade.base != NULL && req->version < 0x200)
+        return req->res.status == 101;
+    return 200 <= req->res.status && req->res.status <= 299;
+}
+
 void h2o_start_response(h2o_req_t *req, h2o_generator_t *generator)
 {
     retain_original_response(req);
@@ -523,7 +533,7 @@ void h2o_start_response(h2o_req_t *req, h2o_generator_t *generator)
     assert(req->_generator == NULL);
     req->_generator = generator;
 
-    if (req->is_tunnel_req && (req->res.status == 101 || req->res.status == 200)) {
+    if (response_establishes_tunnel(req)) {
         /* a tunnel has been established; forward response as is */
     } else {
         /* setup response filters */
