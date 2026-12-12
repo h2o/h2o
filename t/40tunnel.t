@@ -113,9 +113,27 @@ subtest "websocket" => sub {
             test_echo($conn);
         };
     };
+    my $test_upgrade_ignored = sub {
+        my $conn = shift;
+        subtest "upgrade ignored by upstream" => sub {
+            my $req = join(
+                "\r\n",
+                "GET /index.txt HTTP/1.1",
+                "Connection: upgrade",
+                "Upgrade: websocket",
+                "",
+                "",
+            );
+            is $conn->syswrite($req), length($req), "send request";
+            $conn->sysread(my $rbuf, 65536) > 0
+                or die "failed to read HTTP response";
+            like $rbuf, qr{^HTTP\/1\.1 200 }is;
+        };
+    };
     subtest "plaintext" => sub {
         $test_get->('http', $server->{port});
         test_plaintext($test_ws);
+        test_plaintext($test_upgrade_ignored);
     };
     subtest "tls" => sub {
         $test_get->('https', $server->{tls_port});
