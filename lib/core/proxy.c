@@ -672,10 +672,8 @@ static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client, const char *errs
     if (!seen_date_header && emit_missing_date_header)
         h2o_resp_add_date_header(req);
 
-    /* extended CONNECT: adjust response based on the HTTP versions being used (TODO proper check of status code based on upstream
-     * HTTP version) */
-    if (client->upgrade_to != NULL && req->upgrade.base != NULL &&
-        (req->res.status == 101 || (200 <= req->res.status && req->res.status <= 299))) {
+    /* extended CONNECT: adjust response based on the HTTP versions being used */
+    if (req->upgrade.base != NULL && h2o_httpclient__tunnel_is_ready(client, args->status, args->version)) {
         assert(req->is_tunnel_req);
         if (req->version < 0x200) {
             req->res.status = 101;
