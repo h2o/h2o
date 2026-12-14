@@ -195,7 +195,7 @@ paths:
     access-log:
       path: /path/to/access-log.json
       escape: json
-      format: '{"POST": %{POSTDATA}e}'
+      format: '{"POST": "%{POSTDATA}e"}'
 EOT
 ?>
 
