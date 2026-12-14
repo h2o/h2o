@@ -706,9 +706,20 @@ static void terminate_session_streams(struct st_wtmoq_session_t *session)
         l = l->next;
         quicly_stream_t *qs;
         if ((qs = pair->frontend.quic) != NULL) {
-            if (has_send_side(qs) && !quicly_sendstate_transfer_complete(&qs->sendstate) &&
-                quicly_sendstate_eos_type(&qs->sendstate) != QUICLY_SENDSTATE_EOS_TYPE_RESET)
-                quicly_reset_stream(qs, err);
+            if (has_send_side(qs) && !quicly_sendstate_transfer_complete(&qs->sendstate)) {
+                switch (quicly_sendstate_eos_type(&qs->sendstate)) {
+                case QUICLY_SENDSTATE_EOS_TYPE_RESET:
+                    break;
+                case QUICLY_SENDSTATE_EOS_TYPE_RESET_AT:
+                    /* the bytes below the Reliable Size are no longer needed; reset the stream again, using the same error code as
+                     * quicly requires */
+                    quicly_reset_stream(qs, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(qs->sendstate.app_error_code));
+                    break;
+                default:
+                    quicly_reset_stream(qs, err);
+                    break;
+                }
+            }
             if (has_receive_side(qs) && !quicly_recvstate_transfer_complete(&qs->recvstate))
                 quicly_request_stop(qs, err);
             schedule_send(qs);

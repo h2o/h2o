@@ -473,6 +473,32 @@ subtest 'reliable resets' => sub {
     }
 };
 
+subtest 'session closed while RESET_STREAM_AT is outstanding' => sub {
+    # The client gives no credit for the unidirectional streams that h2o opens, so the WebTransport stream header (i.e., the bytes
+    # below the Reliable Size) cannot be sent and the stream remains open after the relay resets it. The client then closes the
+    # session, and the stream is reset again.
+    my ($client, $relay, $session_id) = open_session(client_tp => {0x1d => undef, 0x07 => 0});
+    my $wt_bidi = encode_varint(WT_SIGNAL_BIDI) . encode_varint($session_id);
+    my $ru = $relay->open_stream(1);
+    my $rb = $relay->open_stream(0);
+    # the bidirectional stream, sent after the reset, tells when h2o has handled the reset
+    $relay->send($relay->stream_frame($ru, "abc"), $relay->reset_stream_frame($ru, 5), $relay->stream_frame($rb, "sync"));
+    ok pump([$client, $relay], sub { grep { $client->stream($_)->{data} eq $wt_bidi . "sync" } keys %{$client->{streams}} }),
+        "synced";
+    $client->send($client->stream_frame($session_id, encode_h3_frame(0, encode_close_capsule(7, "bye"))));
+    ok pump([$client, $relay], sub { $relay->{close} }), "relay connection closed";
+    is $relay->{close}{error}, 7, "with the application error code";
+    my $cid;
+    ok pump([$client, $relay], sub { ($cid) = grep { $_ % 4 == 3 && defined $client->stream($_)->{reset} } keys %{$client->{streams}}; defined $cid }),
+        "unidirectional stream reset";
+    is $client->stream($cid)->{reset}, wt_error_to_http3(5), "with the error code of the relay";
+    ok !defined $client->stream($cid)->{reset_at}, "with RESET_STREAM";
+    is $client->stream($cid)->{data} // "", "", "without data";
+    ok !defined $client->{close}, "client connection not closed";
+    # h2o is still up
+    my ($client2, $relay2) = open_session();
+};
+
 subtest 'stream rejected' => sub {
     my ($client, $relay, $session_id) = open_session();
     # a stream of another session
