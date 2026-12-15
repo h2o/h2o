@@ -1324,6 +1324,7 @@ GenericParseError:
 int h2o_connect_lookup_acl(h2o_connect_acl_entry_t *acl_entries, size_t num_acl_entries, struct sockaddr *target)
 {
     uint32_t target_v4addr = 0;
+    int target_has_v4addr = 0;
     uint16_t target_port;
 
     /* reject anything other than v4/v6, as well as converting the values to native format */
@@ -1331,11 +1332,21 @@ int h2o_connect_lookup_acl(h2o_connect_acl_entry_t *acl_entries, size_t num_acl_
     case AF_INET: {
         struct sockaddr_in *sin = (void *)target;
         target_v4addr = ntohl(sin->sin_addr.s_addr);
+        target_has_v4addr = 1;
         target_port = ntohs(sin->sin_port);
     } break;
-    case AF_INET6:
-        target_port = htons(((struct sockaddr_in6 *)target)->sin6_port);
-        break;
+    case AF_INET6: {
+        struct sockaddr_in6 *sin6 = (void *)target;
+        target_port = ntohs(sin6->sin6_port);
+        /* Connecting to an IPv4-mapped IPv6 address (::ffff:a.b.c.d) reaches a.b.c.d over IPv4, therefore the embedded IPv4
+         * address is matched against the IPv4 entries of the ACL too. */
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            uint32_t v4addr;
+            memcpy(&v4addr, sin6->sin6_addr.s6_addr + 12, sizeof(v4addr));
+            target_v4addr = ntohl(v4addr);
+            target_has_v4addr = 1;
+        }
+    } break;
     default:
         return 0;
     }
@@ -1351,7 +1362,7 @@ int h2o_connect_lookup_acl(h2o_connect_acl_entry_t *acl_entries, size_t num_acl_
         case H2O_CONNECT_ACL_ADDRESS_ANY:
             break;
         case H2O_CONNECT_ACL_ADDRESS_V4: {
-            if (target->sa_family != AF_INET)
+            if (!target_has_v4addr)
                 goto Next;
             if (entry->addr.v4 != (target_v4addr & TO_BITMASK(uint32_t, entry->addr_mask)))
                 goto Next;

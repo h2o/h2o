@@ -197,6 +197,42 @@ static void test_acl_port_range(void)
     ok(h2o_connect_lookup_acl(entries, PTLS_ELEMENTSOF(entries), (void *)&sin));
 }
 
+static void test_acl_v4mapped(void)
+{
+    /* the access control list shown in the documentation: deny the local network, then allow port 443 of any host */
+    h2o_connect_acl_entry_t entries[2];
+    ok(h2o_connect_parse_acl(&entries[0], "-192.168.0.0/24") == NULL);
+    ok(h2o_connect_parse_acl(&entries[1], "+*:443") == NULL);
+
+    struct sockaddr_in sin = {.sin_family = AF_INET, .sin_port = htons(443)};
+    sin.sin_addr.s_addr = htonl(0xc0a80001);
+    ok(!h2o_connect_lookup_acl(entries, PTLS_ELEMENTSOF(entries), (void *)&sin));
+
+    /* ::ffff:192.168.0.1 reaches 192.168.0.1, hence it is denied by the same entry */
+    struct sockaddr_in6 sin6 = {.sin6_family = AF_INET6, .sin6_port = htons(443)};
+    memcpy(sin6.sin6_addr.s6_addr,
+           "\0\0\0\0"
+           "\0\0\0\0"
+           "\0\0\xff\xff"
+           "\xc0\xa8\0\1",
+           16);
+    ok(!h2o_connect_lookup_acl(entries, PTLS_ELEMENTSOF(entries), (void *)&sin6));
+
+    /* ::ffff:10.0.0.1 is outside the denied range and therefore allowed */
+    sin6.sin6_addr.s6_addr[12] = 10;
+    sin6.sin6_addr.s6_addr[13] = 0;
+    ok(h2o_connect_lookup_acl(entries, PTLS_ELEMENTSOF(entries), (void *)&sin6));
+
+    /* a genuine IPv6 address is matched as IPv6 */
+    memcpy(sin6.sin6_addr.s6_addr,
+           "\x20\x01\x0d\xb8"
+           "\0\0\0\0"
+           "\0\0\0\0"
+           "\0\0\0\1",
+           16);
+    ok(h2o_connect_lookup_acl(entries, PTLS_ELEMENTSOF(entries), (void *)&sin6));
+}
+
 static void test_acl_legacy_format(void)
 {
     h2o_connect_acl_entry_t entry;
@@ -413,4 +449,5 @@ void test_lib__handler__connect_c()
     subtest("get_next_server_address_for_connect", test_get_next_server_address_for_connect);
     subtest("acl_port_range", test_acl_port_range);
     subtest("acl_legacy_format", test_acl_legacy_format);
+    subtest("acl_v4mapped", test_acl_v4mapped);
 }
