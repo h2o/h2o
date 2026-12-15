@@ -123,6 +123,12 @@ static int tm_is_lessthan(struct tm *x, struct tm *y)
 #undef CMP
 }
 
+static int tm_is_equal(const struct tm *x, const struct tm *y)
+{
+    return x->tm_year == y->tm_year && x->tm_mon == y->tm_mon && x->tm_mday == y->tm_mday && x->tm_hour == y->tm_hour &&
+           x->tm_min == y->tm_min && x->tm_sec == y->tm_sec;
+}
+
 static void close_file(struct st_h2o_sendfile_generator_t *self)
 {
     if (self->file.ref != NULL) {
@@ -792,7 +798,7 @@ static int serve_with_generator(struct st_h2o_sendfile_generator_t *generator, h
             struct tm ir_tm, *last_modified_tm;
             if (h2o_time_parse_rfc1123(if_range->base, if_range->len, &ir_tm) == 0) {
                 last_modified_tm = h2o_filecache_get_last_modified(generator->file.ref, NULL);
-                if (tm_is_lessthan(&ir_tm, last_modified_tm))
+                if (!tm_is_equal(&ir_tm, last_modified_tm))
                     goto EntireFile;
             } else { /* treat it as an e-tag */
                 char etag[H2O_FILECACHE_ETAG_MAXLEN + 1];
