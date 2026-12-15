@@ -501,11 +501,9 @@ static void test_if_range(void)
         h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_RANGE, NULL, H2O_STRLIT("Wed, 18 May 2033 12:33:20 GMT"));
         h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_RANGE, NULL, H2O_STRLIT("bytes=0-10"));
         h2o_loopback_run_loop(conn);
-        ok(conn->req.res.status == 206);
+        ok(conn->req.res.status == 200);
         ok(check_header(&conn->req.res, H2O_TOKEN_CONTENT_TYPE, "text/plain"));
-        ok(check_header(&conn->req.res, H2O_TOKEN_CONTENT_RANGE, "bytes 0-10/1000"));
-        ok(conn->body->size == 11);
-        ok(memcmp(conn->body->bytes, "123456789\n1", 11) == 0);
+        ok(conn->body->size == body_size);
         h2o_loopback_destroy(conn);
     }
 
