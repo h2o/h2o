@@ -764,7 +764,7 @@ static int serve_with_generator(struct st_h2o_sendfile_generator_t *generator, h
         h2o_iovec_t *if_none_match = &req->headers.entries[if_none_match_header_index].value;
         char etag[H2O_FILECACHE_ETAG_MAXLEN + 1];
         size_t etag_len = h2o_filecache_get_etag(generator->file.ref, etag);
-        if (h2o_filecache_compare_etag_strong(if_none_match->base, if_none_match->len, etag, etag_len))
+        if (h2o_filecache_compare_etag_weak(if_none_match->base, if_none_match->len, etag, etag_len))
             goto NotModified;
     } else if ((if_modified_since_header_index = h2o_find_header(&req->headers, H2O_TOKEN_IF_MODIFIED_SINCE, -1)) != -1) {
         h2o_iovec_t *ims_vec = &req->headers.entries[if_modified_since_header_index].value;

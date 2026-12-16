@@ -335,7 +335,7 @@ static void test_if_modified_since(void)
 
 static void test_if_match(void)
 {
-    h2o_iovec_t etag = {NULL};
+    h2o_iovec_t etag = {NULL}, weak_etag = {NULL};
 
     { /* obtain etag */
         h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
@@ -350,6 +350,11 @@ static void test_if_match(void)
         }
         etag = h2o_strdup(NULL, conn->req.res.headers.entries[etag_index].value.base,
                           conn->req.res.headers.entries[etag_index].value.len);
+        weak_etag.base = malloc(etag.len + 2);
+        weak_etag.len = etag.len + 2;
+        weak_etag.base[0] = 'W';
+        weak_etag.base[1] = '/';
+        memcpy(weak_etag.base + 2, etag.base, etag.len);
         h2o_loopback_destroy(conn);
     }
 
@@ -364,7 +369,19 @@ static void test_if_match(void)
         h2o_loopback_destroy(conn);
     }
 
+    { /* send if-none-match using a weak etag */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_NONE_MATCH, NULL, weak_etag.base, weak_etag.len);
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 304);
+        ok(conn->body->size == 0);
+        h2o_loopback_destroy(conn);
+    }
+
     free(etag.base);
+    free(weak_etag.base);
 }
 
 static void test_if_range(void)
@@ -766,6 +783,18 @@ static void test_strong_etag_cmp()
     ok(!h2o_filecache_compare_etag_strong(H2O_STRLIT(""), H2O_STRLIT("")));
 }
 
+static void test_weak_etag_cmp()
+{
+    ok(h2o_filecache_compare_etag_weak(H2O_STRLIT("\"1\""), H2O_STRLIT("\"1\"")));
+    ok(h2o_filecache_compare_etag_weak(H2O_STRLIT("W/\"1\""), H2O_STRLIT("\"1\"")));
+    ok(h2o_filecache_compare_etag_weak(H2O_STRLIT("\"1\""), H2O_STRLIT("W/\"1\"")));
+    ok(h2o_filecache_compare_etag_weak(H2O_STRLIT("W/\"1\""), H2O_STRLIT("W/\"1\"")));
+    ok(!h2o_filecache_compare_etag_weak(H2O_STRLIT("W/\"1\""), H2O_STRLIT("W/\"2\"")));
+    ok(!h2o_filecache_compare_etag_weak(H2O_STRLIT("W/\"1\""), H2O_STRLIT("\"2\"")));
+    ok(!h2o_filecache_compare_etag_weak(H2O_STRLIT("w/\"1\""), H2O_STRLIT("\"1\"")));
+    ok(!h2o_filecache_compare_etag_weak(H2O_STRLIT("W/\"1"), H2O_STRLIT("W/\"1\"")));
+}
+
 void test_lib__handler__file_c()
 {
     h2o_globalconf_t globalconf;
@@ -923,6 +952,7 @@ void test_lib__handler__file_c()
     subtest("range request", test_range_req);
     subtest("if-range", test_if_range);
     subtest("strong etag comparison", test_strong_etag_cmp);
+    subtest("weak etag comparison", test_weak_etag_cmp);
 
     h2o_context_dispose(&ctx);
     h2o_config_dispose(&globalconf);
