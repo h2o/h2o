@@ -336,10 +336,13 @@ static void test_if_modified_since(void)
 static void test_if_match(void)
 {
     h2o_iovec_t etag = {NULL};
+    char lm_date[H2O_TIMESTR_RFC1123_LEN + 1];
+    char tag_list[H2O_FILECACHE_ETAG_MAXLEN + 16], weak_etag[H2O_FILECACHE_ETAG_MAXLEN + 3];
+    size_t body_size;
 
-    { /* obtain etag */
+    { /* obtain etag and last-modified */
         h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
-        ssize_t etag_index;
+        ssize_t etag_index, lm_index;
         conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
         conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
         h2o_loopback_run_loop(conn);
@@ -350,6 +353,14 @@ static void test_if_match(void)
         }
         etag = h2o_strdup(NULL, conn->req.res.headers.entries[etag_index].value.base,
                           conn->req.res.headers.entries[etag_index].value.len);
+        if ((lm_index = h2o_find_header(&conn->req.res.headers, H2O_TOKEN_LAST_MODIFIED, -1)) == -1) {
+            ok(0);
+            return;
+        }
+        ok(conn->req.res.headers.entries[lm_index].value.len == H2O_TIMESTR_RFC1123_LEN);
+        memcpy(lm_date, conn->req.res.headers.entries[lm_index].value.base, H2O_TIMESTR_RFC1123_LEN);
+        lm_date[H2O_TIMESTR_RFC1123_LEN] = '\0';
+        body_size = conn->body->size;
         h2o_loopback_destroy(conn);
     }
 
@@ -361,6 +372,109 @@ static void test_if_match(void)
         h2o_loopback_run_loop(conn);
         ok(conn->req.res.status == 304);
         ok(conn->body->size == 0);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-match using the obtained etag */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, etag.base, etag.len);
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 200);
+        ok(conn->body->size == body_size);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-match using a non-matching etag */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, H2O_STRLIT("\"old\""));
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 412);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-match using a list containing the obtained etag */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        int list_len = snprintf(tag_list, sizeof(tag_list), "\"old\", %s", etag.base);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, tag_list, list_len);
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 200);
+        ok(conn->body->size == body_size);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-match using wildcard */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, H2O_STRLIT("*"));
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 200);
+        ok(conn->body->size == body_size);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-match using a weak etag */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        int weak_len = snprintf(weak_etag, sizeof(weak_etag), "W/%s", etag.base);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, weak_etag, weak_len);
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 412);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-unmodified-since using the obtained last-modified */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_UNMODIFIED_SINCE, NULL, lm_date,
+                       H2O_TIMESTR_RFC1123_LEN);
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 200);
+        ok(conn->body->size == body_size);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* send if-unmodified-since using an old date */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_UNMODIFIED_SINCE, NULL,
+                       H2O_STRLIT("Sun, 06 Nov 1994 08:49:37 GMT"));
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 412);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* matching if-match takes precedence over an old if-unmodified-since */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, etag.base, etag.len);
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_UNMODIFIED_SINCE, NULL,
+                       H2O_STRLIT("Sun, 06 Nov 1994 08:49:37 GMT"));
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 200);
+        ok(conn->body->size == body_size);
+        h2o_loopback_destroy(conn);
+    }
+
+    { /* non-matching if-match takes precedence over if-unmodified-since */
+        h2o_loopback_conn_t *conn = h2o_loopback_create(&ctx, ctx.globalconf->hosts);
+        conn->req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+        conn->req.input.path = h2o_iovec_init(H2O_STRLIT("/"));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_MATCH, NULL, H2O_STRLIT("\"old\""));
+        h2o_add_header(&conn->req.pool, &conn->req.headers, H2O_TOKEN_IF_UNMODIFIED_SINCE, NULL, lm_date,
+                       H2O_TIMESTR_RFC1123_LEN);
+        h2o_loopback_run_loop(conn);
+        ok(conn->req.res.status == 412);
         h2o_loopback_destroy(conn);
     }
 
