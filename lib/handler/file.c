@@ -123,6 +123,42 @@ static int tm_is_lessthan(struct tm *x, struct tm *y)
 #undef CMP
 }
 
+static int compare_etag_list(const h2o_iovec_t *list, const char *etag, size_t etag_len)
+{
+    const char *p = list->base, *end = p + list->len;
+
+    while (p != end) {
+        const char *tag_start, *tag_end;
+
+        while (p != end && (*p == ' ' || *p == '\t' || *p == ','))
+            ++p;
+        if (p == end)
+            break;
+        if (*p == '*') {
+            while (++p != end && (*p == ' ' || *p == '\t'))
+                ;
+            return p == end || *p == ',';
+        }
+        tag_start = p;
+        if (end - p >= 2 && p[0] == 'W' && p[1] == '/')
+            p += 2;
+        if (p == end || *p != '"')
+            return 0;
+        for (++p; p != end && *p != '"'; ++p)
+            ;
+        if (p == end)
+            return 0;
+        tag_end = ++p;
+        if (h2o_filecache_compare_etag_strong(tag_start, tag_end - tag_start, etag, etag_len))
+            return 1;
+        while (p != end && (*p == ' ' || *p == '\t'))
+            ++p;
+        if (p != end && *p != ',')
+            return 0;
+    }
+    return 0;
+}
+
 static void close_file(struct st_h2o_sendfile_generator_t *self)
 {
     if (self->file.ref != NULL) {
@@ -740,6 +776,7 @@ static int serve_with_generator(struct st_h2o_sendfile_generator_t *generator, h
 {
     enum { METHOD_IS_GET, METHOD_IS_HEAD, METHOD_IS_OTHER } method_type;
     size_t if_modified_since_header_index, if_none_match_header_index;
+    size_t if_match_header_index, if_unmodified_since_header_index;
     size_t range_header_index, if_range_header_index;
 
     /* determine the method */
@@ -758,6 +795,23 @@ static int serve_with_generator(struct st_h2o_sendfile_generator_t *generator, h
         return delegate_dynamic_request(req, resolved_path, h2o_iovec_init(NULL, 0), rpath, rpath_len, mime_type);
     }
     assert(mime_type->type == H2O_MIMEMAP_TYPE_MIMETYPE);
+
+    /* if-match and if-unmodified-since */
+    if ((if_match_header_index = h2o_find_header(&req->headers, H2O_TOKEN_IF_MATCH, -1)) != -1) {
+        h2o_iovec_t *if_match = &req->headers.entries[if_match_header_index].value;
+        char etag[H2O_FILECACHE_ETAG_MAXLEN + 1];
+        size_t etag_len = h2o_filecache_get_etag(generator->file.ref, etag);
+        if (!compare_etag_list(if_match, etag, etag_len))
+            goto PreconditionFailed;
+    } else if ((if_unmodified_since_header_index = h2o_find_header(&req->headers, H2O_TOKEN_IF_UNMODIFIED_SINCE, -1)) != -1) {
+        h2o_iovec_t *ius_vec = &req->headers.entries[if_unmodified_since_header_index].value;
+        struct tm ius_tm, *last_modified_tm;
+        if (h2o_time_parse_rfc1123(ius_vec->base, ius_vec->len, &ius_tm) == 0) {
+            last_modified_tm = h2o_filecache_get_last_modified(generator->file.ref, NULL);
+            if (tm_is_lessthan(&ius_tm, last_modified_tm))
+                goto PreconditionFailed;
+        }
+    }
 
     /* if-non-match and if-modified-since */
     if ((if_none_match_header_index = h2o_find_header(&req->headers, H2O_TOKEN_IF_NONE_MATCH, -1)) != -1) {
@@ -878,6 +932,10 @@ NotModified:
     h2o_send_inline(req, NULL, 0);
 Close:
     close_file(generator);
+    return 0;
+PreconditionFailed:
+    close_file(generator);
+    h2o_send_error_generic(req, 412, "Precondition Failed", "precondition failed", H2O_SEND_ERROR_KEEP_HEADERS);
     return 0;
 }
 
