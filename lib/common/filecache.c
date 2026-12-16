@@ -184,3 +184,16 @@ int h2o_filecache_compare_etag_strong(const char *tag1, size_t tag1_len, const c
     }
     return h2o_memis(tag1, tag1_len, tag2, tag2_len);
 }
+
+int h2o_filecache_compare_etag_weak(const char *tag1, size_t tag1_len, const char *tag2, size_t tag2_len)
+{
+    if (tag1_len >= 2 && tag1[0] == 'W' && tag1[1] == '/') {
+        tag1 += 2;
+        tag1_len -= 2;
+    }
+    if (tag2_len >= 2 && tag2[0] == 'W' && tag2[1] == '/') {
+        tag2 += 2;
+        tag2_len -= 2;
+    }
+    return h2o_filecache_compare_etag_strong(tag1, tag1_len, tag2, tag2_len);
+}
