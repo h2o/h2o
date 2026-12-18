@@ -106,7 +106,7 @@ static void test_h3_server_initiated_bidi(void)
     h2o_evloop_t *loop = h2o_evloop_create();
     h2o_context_init(&ctx, loop, &globalconf);
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
-    h2o_http3client_ctx_t *h3ctx = h2o_create_proxy_http3_context(&ctx, ssl_ctx, 0, 0);
+    h2o_http3client_ctx_t *h3ctx = h2o_create_proxy_http3_context(&ctx, ssl_ctx, 0, 0, 0);
     ok(h3ctx->quic.transport_params.max_streams_bidi == 0);
     h2o_destroy_proxy_http3_context(h3ctx);
     SSL_CTX_free(ssl_ctx);
