@@ -95,7 +95,39 @@ static void test_should_use_h2(void)
     }
 }
 
+#if !H2O_USE_LIBUV
+static void test_h3_server_initiated_bidi(void)
+{
+    /* the client does not let the server open bidirectional streams */
+    h2o_globalconf_t globalconf;
+    h2o_context_t ctx;
+    h2o_config_init(&globalconf);
+    h2o_config_register_host(&globalconf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+    h2o_evloop_t *loop = h2o_evloop_create();
+    h2o_context_init(&ctx, loop, &globalconf);
+    SSL_CTX *ssl_ctx = SSL_CTX_new(SSLv23_client_method());
+    h2o_http3client_ctx_t *h3ctx = h2o_create_proxy_http3_context(&ctx, ssl_ctx, 0, 0, 0);
+    ok(h3ctx->quic.transport_params.max_streams_bidi == 0);
+    h2o_destroy_proxy_http3_context(h3ctx);
+    SSL_CTX_free(ssl_ctx);
+    h2o_context_dispose(&ctx);
+    h2o_config_dispose(&globalconf);
+    h2o_evloop_destroy(loop);
+
+    /* and treats one that opens anyway as a connection error (RFC 9114 section 6.1) instead of aborting */
+    quicly_stream_t qs = {.stream_id = 1};
+    ok(h2o_httpclient_http3_on_stream_open.cb(&h2o_httpclient_http3_on_stream_open, &qs) == H2O_HTTP3_ERROR_STREAM_CREATION);
+    ok(qs.callbacks == NULL);
+    qs.stream_id = 0;
+    ok(h2o_httpclient_http3_on_stream_open.cb(&h2o_httpclient_http3_on_stream_open, &qs) == 0);
+    ok(qs.callbacks != NULL);
+}
+#endif
+
 void test_lib__common__httpclient_c(void)
 {
     subtest("should_use_h2", test_should_use_h2);
+#if !H2O_USE_LIBUV
+    subtest("h3_server_initiated_bidi", test_h3_server_initiated_bidi);
+#endif
 }

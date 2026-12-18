@@ -813,6 +813,7 @@ int main(int argc, char **argv)
         assert(h3ctx.quic.cid_encryptor != NULL);
         ptls_clear_memory(random_key, sizeof(random_key));
     }
+    h3ctx.quic.transport_params.max_streams_bidi = 0;
     h3ctx.quic.stream_open = &h2o_httpclient_http3_on_stream_open;
     h3ctx.load_session = load_http3_session_cb;
 
