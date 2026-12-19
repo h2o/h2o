@@ -1706,7 +1706,11 @@ static int setaffinity_stub(neverbleed_iobuf_t *buf)
         return -1;
     }
 
-    assert(cpuset_len == sizeof(NEVERBLEED_CPU_SET_T));
+    if (cpuset_len != sizeof(NEVERBLEED_CPU_SET_T)) {
+        errno = 0;
+        warnf("%s: unexpected cpuset size:%zu", __FUNCTION__, cpuset_len);
+        return -1;
+    }
     memcpy(&cpuset, cpuset_bytes, cpuset_len);
 
 #ifdef __NetBSD__
