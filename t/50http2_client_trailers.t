@@ -11,7 +11,7 @@ my $quic_port = empty_port({ host  => "0.0.0.0", proto => "udp" });
 my $h2g = spawn_h2get_backend(<< "EOC"
     if f.type == 'HEADERS' and (f.flags & END_STREAM) == END_STREAM then
         conn.send_headers({":status" => "200", "content-length" => "0"}, f.stream_id, END_HEADERS)
-        conn.send_headers({"trailer" => "1"}, f.stream_id, END_HEADERS | END_STREAM)
+        conn.send_headers({"trailer" => "1", "keep-alive" => "timeout=60"}, f.stream_id, END_HEADERS | END_STREAM)
     end
 EOC
 );
@@ -42,6 +42,8 @@ run_with_curl($server, sub {
         # trailers of a response without body are tested only for HTTP/2
         like $resp, qr{trailer: 1}is, "$curl_cmd, found trailer"
             if $curl_cmd =~ /http2/;
+        # `keep-alive` is specific to the upstream connection and must not be forwarded
+        unlike $resp, qr{keep-alive: timeout=60}is, "$curl_cmd, hop-by-hop trailer dropped";
         unlike $resp, qr{Operation timed out after}, "time out";
     });
 
