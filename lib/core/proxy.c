@@ -502,6 +502,24 @@ static void on_body_on_close(struct rp_generator_t *self, const char *errstr)
     }
 }
 
+/**
+ * Builds the trailer section to be sent downstream, dropping the fields that are specific to the upstream connection. This is the
+ * same filter that `on_head` and `on_informational` apply to the header section.
+ */
+static void set_response_trailers(struct rp_generator_t *self, h2o_header_t *trailers, size_t num_trailers)
+{
+    h2o_req_t *req = self->src_req;
+
+    req->res.trailers = (h2o_headers_t){NULL};
+    h2o_vector_reserve(&req->pool, &req->res.trailers, num_trailers);
+    for (size_t i = 0; i != num_trailers; ++i) {
+        if (h2o_iovec_is_token(trailers[i].name) &&
+            H2O_STRUCT_FROM_MEMBER(h2o_token_t, buf, trailers[i].name)->flags.proxy_should_drop_for_res)
+            continue;
+        req->res.trailers.entries[req->res.trailers.size++] = trailers[i];
+    }
+}
+
 static int on_body(h2o_httpclient_t *client, const char *errstr, h2o_header_t *trailers, size_t num_trailers)
 {
     int generator_disposed = 0;
@@ -512,7 +530,7 @@ static int on_body(h2o_httpclient_t *client, const char *errstr, h2o_header_t *t
 
     if (num_trailers != 0) {
         assert(errstr == h2o_httpclient_error_is_eos);
-        self->src_req->res.trailers = (h2o_headers_t){trailers, num_trailers, num_trailers};
+        set_response_trailers(self, trailers, num_trailers);
     }
 
     if (errstr != NULL) {
@@ -538,7 +556,7 @@ static int on_body_piped(h2o_httpclient_t *client, const char *errstr, h2o_heade
 
     if (num_trailers != 0) {
         assert(errstr == h2o_httpclient_error_is_eos);
-        self->src_req->res.trailers = (h2o_headers_t){trailers, num_trailers, num_trailers};
+        set_response_trailers(self, trailers, num_trailers);
     }
 
     if (errstr != NULL) {
