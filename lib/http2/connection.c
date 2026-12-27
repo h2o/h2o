@@ -703,6 +703,12 @@ static int handle_incoming_request(h2o_http2_conn_t *conn, h2o_http2_stream_t *s
         return send_invalid_request_error(conn, stream, *err_desc);
     }
 
+    /* each protocol implementation validates masque */
+    if (!h2o_req_validate_pseudo_headers(&stream->req)) {
+        ret = H2O_HTTP2_ERROR_PROTOCOL;
+        goto SendRSTStream;
+    }
+
     /* special handling of CONNECT method */
     if (is_connect) {
         /* reject the request if content-length is specified or if the stream has been closed */
