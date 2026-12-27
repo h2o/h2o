@@ -64,6 +64,16 @@ EOT
         lives_ok { $data = decode_json($body) };
         ok(exists $data->{hpack});
     };
+
+    subtest "header fields are escaped" => sub {
+        # the etag of the preceding response enters the outbound dynamic table carrying its surrounding double quotes
+        my ($headers, $body) =
+            run_prog("$curl_cmd --output /dev/null $proto://127.0.0.1:$port/alice.txt --output /dev/stdout $url");
+        like($headers, qr!^HTTP/2(\.0)? 200!);
+        my $data;
+        lives_ok { $data = decode_json($body) } "response is valid JSON";
+        ok($data && grep({ $_->[0] eq "etag" } @{$data->{hpack}->{outboundDynamicHeaderTable}}), "etag is in the table");
+    };
 };
 
 done_testing();
