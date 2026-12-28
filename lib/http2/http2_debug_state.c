@@ -84,6 +84,44 @@ __attribute__((format(printf, 3, 4))) static void append_chunk(h2o_mem_pool_t *p
     chunks->entries[chunks->size++] = v;
 }
 
+/**
+ * Escapes a header field name or value so that it can be emitted within a JSON string (RFC 8259 section 7). Octets outside the
+ * printable ASCII range are escaped as well, as the document is served as UTF-8 while header fields can carry arbitrary octets.
+ */
+static const char *escape_json_string(h2o_mem_pool_t *pool, const char *s, size_t len)
+{
+    char *buf = h2o_mem_alloc_pool(pool, char, len * 6 + 1), *dst = buf;
+
+    for (size_t i = 0; i != len; ++i) {
+        unsigned char ch = (unsigned char)s[i];
+        switch (ch) {
+        case '"':
+            *dst++ = '\\';
+            *dst++ = '"';
+            break;
+        case '\\':
+            *dst++ = '\\';
+            *dst++ = '\\';
+            break;
+        default:
+            if (0x20 <= ch && ch < 0x7f) {
+                *dst++ = (char)ch;
+            } else {
+                *dst++ = '\\';
+                *dst++ = 'u';
+                *dst++ = '0';
+                *dst++ = '0';
+                *dst++ = "0123456789abcdef"[ch >> 4];
+                *dst++ = "0123456789abcdef"[ch & 0xf];
+            }
+            break;
+        }
+    }
+    *dst = '\0';
+
+    return buf;
+}
+
 static void append_header_table_chunks(h2o_mem_pool_t *pool, h2o_iovec_vector_t *chunks, h2o_hpack_header_table_t *header_table)
 {
     int i;
@@ -91,8 +129,9 @@ static void append_header_table_chunks(h2o_mem_pool_t *pool, h2o_iovec_vector_t 
         h2o_hpack_header_table_entry_t *entry = h2o_hpack_header_table_get(header_table, i);
         append_chunk(pool, chunks,
                      "\n"
-                     "      [ \"%.*s\", \"%.*s\" ],",
-                     (int)entry->name->len, entry->name->base, (int)entry->value->len, entry->value->base);
+                     "      [ \"%s\", \"%s\" ],",
+                     escape_json_string(pool, entry->name->base, entry->name->len),
+                     escape_json_string(pool, entry->value->base, entry->value->len));
     }
 
     if (i > 0) {
