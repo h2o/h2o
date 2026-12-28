@@ -376,7 +376,8 @@ static const char *init_headers(h2o_mem_pool_t *pool, h2o_headers_t *headers, co
                                 h2o_iovec_t *connection, h2o_iovec_t *host, h2o_iovec_t *upgrade, ssize_t *expect_header_index,
                                 ssize_t *entity_header_index, int *force_close)
 {
-    int has_content_length = 0, has_transfer_encoding = 0;
+    ssize_t content_length_header_index = -1;
+    int has_transfer_encoding = 0;
     *entity_header_index = -1;
     *expect_header_index = -1;
 
@@ -405,7 +406,12 @@ static const char *init_headers(h2o_mem_pool_t *pool, h2o_headers_t *headers, co
                         host->base = (char *)src[i].value;
                         host->len = src[i].value_len;
                     } else if (name_token == H2O_TOKEN_CONTENT_LENGTH) {
-                        has_content_length = 1;
+                        /* RFC 9112 section 6.3 requires rejecting contradicting values; duplicates of one value are accepted */
+                        if (content_length_header_index != -1 &&
+                            h2o_strtosize(src[i].value, src[i].value_len) !=
+                                h2o_strtosize(src[content_length_header_index].value, src[content_length_header_index].value_len))
+                            return "contradicting content-length headers";
+                        content_length_header_index = i;
                         if (*entity_header_index == -1)
                             *entity_header_index = i;
                     } else if (name_token == H2O_TOKEN_TRANSFER_ENCODING) {
@@ -431,7 +437,7 @@ static const char *init_headers(h2o_mem_pool_t *pool, h2o_headers_t *headers, co
     }
 
     /* RFC 9112 section 6.1 requires closing the connection after responding to a request containing both headers. */
-    *force_close = has_content_length && has_transfer_encoding;
+    *force_close = content_length_header_index != -1 && has_transfer_encoding;
 
     return NULL;
 }

@@ -78,6 +78,33 @@ subtest "content-length and transfer-encoding" => sub {
     }
 };
 
+subtest "multiple content-length headers" => sub {
+    my $post_and_get = sub {
+        send_and_receive($server->{port},
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:$server->{port}\r\n" . join('', map { "$_\r\n" } @_) . "\r\nabcde" .
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:$server->{port}\r\nConnection: close\r\n\r\n");
+    };
+    for my $values ([5, 6], [6, 5], [0, 5], [5, 5, 6], [5, "abc"], ["abc", 5], [5, ""]) {
+        subtest "contradicting: " . join(" and ", map { "'$_'" } @$values) => sub {
+            my $resp = $post_and_get->(map { "Content-Length: $_" } @$values);
+            like $resp, qr{^HTTP/1\.1 400 }, "rejected";
+            my ($resp_headers) = split /\r\n\r\n/, $resp, 2;
+            like $resp_headers, qr{^connection: close\r?$}mi, "connection is closed";
+            is scalar(() = $resp =~ /HTTP\/1\.1 /g), 1, "pipelined request is not processed";
+        };
+    }
+    subtest "contradicting, with transfer-encoding" => sub {
+        for my $headers (["Transfer-Encoding: chunked", "Content-Length: 5", "Content-Length: 6"],
+                         ["Content-Length: 5", "Transfer-Encoding: chunked", "Content-Length: 6"]) {
+            like $post_and_get->(@$headers), qr{^HTTP/1\.1 400 .*contradicting content-length headers$}s, join(", ", @$headers);
+        }
+    };
+    subtest "identical" => sub {
+        my $resp = $post_and_get->("Content-Length: 5", "Content-Length: 5");
+        like $resp, qr{^HTTP/1\.1 405 Method Not Allowed\r\n.*HTTP/1\.1 200 OK\r\n}s, "both requests are processed";
+    };
+};
+
 done_testing;
 
 sub send_and_receive {
