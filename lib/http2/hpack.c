@@ -82,21 +82,53 @@ int64_t h2o_hpack_decode_int(const uint8_t **src, const uint8_t *src_end, unsign
     return value;
 }
 
-static char *huffdecode4(char *dst, uint8_t in, uint8_t *state, int *maybe_eos, uint8_t *seen_char_types)
+static inline uint32_t huff_load_be32(const uint8_t *p)
 {
-    const nghttp2_huff_decode *entry = huff_decode_table[*state] + in;
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return v;
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ &&                  \
+    (defined(__GNUC__) || defined(__clang__))
+    return __builtin_bswap32(v);
+#else
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+#endif
+}
 
-    if ((entry->flags & NGHTTP2_HUFF_FAIL) != 0)
-        return NULL;
-    if ((entry->flags & NGHTTP2_HUFF_SYM) != 0) {
-        *dst++ = entry->sym;
-        *seen_char_types |= (entry->flags & (NGHTTP2_HUFF_INVALID_CHARS | NGHTTP2_HUFF_UPPER_CASE_CHAR |
-                                             NGHTTP2_HUFF_INVALID_FOR_METHOD | NGHTTP2_HUFF_INVALID_FOR_PATH));
+static inline uint64_t huff_load_be64(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return v;
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ &&                  \
+    (defined(__GNUC__) || defined(__clang__))
+    return __builtin_bswap64(v);
+#else
+    return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+           ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8) | (uint64_t)p[7];
+#endif
+}
+
+typedef struct {
+    uint8_t sym;
+    uint8_t flags;
+    uint8_t nbits; /* 0 if EOS (0x3fffffff) */
+} huff_long_decode_result_t;
+
+static inline huff_long_decode_result_t huff_lookup_long(uint64_t bitbuf)
+{
+    uint32_t top30 = (uint32_t)(bitbuf >> 34);
+    for (size_t bi = 0; bi < sizeof(huff_decode_long_buckets) / sizeof(huff_decode_long_buckets[0]); ++bi) {
+        if (top30 <= huff_decode_long_buckets[bi].max_val30) {
+            unsigned nb = huff_decode_long_buckets[bi].nbits;
+            const h2o_huff_decode_long_sym_t *ls = huff_decode_long_syms + huff_decode_long_buckets[bi].base_idx +
+                                                   ((top30 >> (30 - nb)) - huff_decode_long_buckets[bi].first_code);
+            return (huff_long_decode_result_t){ls->sym, ls->flags, (uint8_t)nb};
+        }
     }
-    *state = entry->state;
-    *maybe_eos = (entry->flags & NGHTTP2_HUFF_ACCEPTED) != 0;
-
-    return dst;
+    return (huff_long_decode_result_t){0, 0, 0};
 }
 
 const char h2o_hpack_err_missing_mandatory_pseudo_header[] = "missing mandatory pseudo header";
@@ -115,25 +147,9 @@ static int header_value_valid_as_whole(const char *s, size_t len)
     return 1;
 }
 
-size_t h2o_hpack_decode_huffman(char *_dst, unsigned *soft_errors, const uint8_t *src, size_t len, int is_name,
-                                const char **err_desc)
+static inline size_t huff_validate_decoded(char *_dst, char *dst, unsigned *soft_errors, uint8_t seen_char_types, int is_name,
+                                           const char **err_desc)
 {
-    char *dst = _dst;
-    const uint8_t *src_end = src + len;
-    uint8_t state = 0, seen_char_types = 0;
-    int maybe_eos = 1;
-
-    /* decode */
-    for (; src < src_end; src++) {
-        if ((dst = huffdecode4(dst, *src >> 4, &state, &maybe_eos, &seen_char_types)) == NULL)
-            return SIZE_MAX;
-        if ((dst = huffdecode4(dst, *src & 0xf, &state, &maybe_eos, &seen_char_types)) == NULL)
-            return SIZE_MAX;
-    }
-    if (!maybe_eos)
-        return SIZE_MAX;
-
-    /* validate */
     if (is_name) {
         if (dst == _dst) {
             *soft_errors |= H2O_HPACK_SOFT_ERROR_BIT_INVALID_NAME;
@@ -156,8 +172,215 @@ size_t h2o_hpack_decode_huffman(char *_dst, unsigned *soft_errors, const uint8_t
         if ((seen_char_types & NGHTTP2_HUFF_INVALID_FOR_PATH) != 0)
             *soft_errors |= H2O_HPACK_SOFT_ERROR_BIT_INVALID_PATH;
     }
-
     return dst - _dst;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static size_t huff_decode_bulk(char *_dst, unsigned *soft_errors, const uint8_t *src, size_t len, int is_name,
+                               const char **err_desc)
+{
+    char *dst = _dst;
+    const uint8_t *src_end = src + len;
+    uint8_t seen_char_types = 0;
+    uint64_t bitbuf = huff_load_be64(src);
+    src += 8;
+    unsigned avail = 64;
+    unsigned bit_off = 0;
+
+    /*
+     * Decode up to 2 symbols per 12-bit lookup without branching on symbol count.
+     * Unconditional 2-byte stores to `dst` are always within the caller's 2 * len buffer whenever at least one symbol (>= 5 bits)
+     * remains to be decoded: at most floor((8 * len - 5) / 5) bytes have been written so far, and floor((8 * len - 5) / 5) + 2 <=
+     * 2 * len holds for every len >= 1.
+     */
+#define HUFF_FAST_STEP(slow_label)                                                                                                 \
+    do {                                                                                                                           \
+        size_t idx = (size_t)(bitbuf >> (64 - H2O_HUFF_FAST_BITS));                                                                \
+        uint8_t nb = huff_decode_fast_table[idx].nbits;                                                                            \
+        if (H2O_UNLIKELY(nb == 0))                                                                                                 \
+            goto slow_label;                                                                                                       \
+        bitbuf <<= nb;                                                                                                             \
+        avail -= nb;                                                                                                               \
+        memcpy(dst, huff_decode_fast_table[idx].sym, 2);                                                                           \
+        uint8_t fl = huff_decode_fast_table[idx].flags;                                                                            \
+        dst += fl & H2O_HUFF_FAST_COUNT_MASK;                                                                                      \
+        seen_char_types |= fl;                                                                                                     \
+    } while (0)
+
+    /* Keep `bitbuf` full (64 valid bits) and prefetch the next 8 bytes before 4 unrolled lookups.
+     * Since 4 lookups consume 20..48 bits and `next_raw` holds 57..64 valid bits (64 - bit_off), `bitbuf |= next_raw >> avail`
+     * refills `bitbuf` to 64 valid bits with no mask and no shift-count UB (16 <= avail <= 44). */
+    while (src_end - src >= 8) {
+        uint64_t next_raw = huff_load_be64(src) << bit_off;
+        HUFF_FAST_STEP(LongInMain);
+        HUFF_FAST_STEP(LongInMain);
+        HUFF_FAST_STEP(LongInMain);
+        HUFF_FAST_STEP(LongInMain);
+        bitbuf |= next_raw >> avail;
+        {
+            unsigned adv = bit_off + (64 - avail);
+            src += adv >> 3;
+            bit_off = adv & 7;
+            avail = 64;
+        }
+        continue;
+
+    LongInMain:
+        if (avail < 64) {
+            bitbuf |= next_raw >> avail;
+            unsigned adv = bit_off + (64 - avail);
+            src += adv >> 3;
+            bit_off = adv & 7;
+            avail = 64;
+        }
+        {
+            huff_long_decode_result_t lr = huff_lookup_long(bitbuf);
+            if (H2O_UNLIKELY(lr.nbits == 0))
+                return SIZE_MAX;
+            *dst++ = (char)lr.sym;
+            seen_char_types |= lr.flags;
+            bitbuf <<= lr.nbits;
+            avail -= lr.nbits;
+        }
+        if (src_end - src >= 8) {
+            uint64_t nr = huff_load_be64(src) << bit_off;
+            bitbuf |= nr >> avail;
+            unsigned adv = bit_off + (64 - avail);
+            src += adv >> 3;
+            bit_off = adv & 7;
+            avail = 64;
+        } else {
+            break;
+        }
+    }
+
+#undef HUFF_FAST_STEP
+
+    /* Drain remaining bytes (fewer than 8 unread bytes remain in `src..src_end`). */
+    for (;;) {
+        if (avail <= 56 && src < src_end) {
+            if (bit_off != 0) {
+                uint64_t b = (uint64_t)(*src++) << (56 + bit_off);
+                bitbuf |= b >> avail;
+                avail += 8 - bit_off;
+                bit_off = 0;
+            }
+            while (avail <= 56 && src < src_end) {
+                bitbuf |= (uint64_t)(*src++) << (56 - avail);
+                avail += 8;
+            }
+        }
+        if (avail >= H2O_HUFF_FAST_BITS) {
+            size_t idx = (size_t)(bitbuf >> (64 - H2O_HUFF_FAST_BITS));
+            uint8_t nb = huff_decode_fast_table[idx].nbits;
+            if (H2O_LIKELY(nb != 0)) {
+                bitbuf <<= nb;
+                avail -= nb;
+                memcpy(dst, huff_decode_fast_table[idx].sym, 2);
+                uint8_t fl = huff_decode_fast_table[idx].flags;
+                dst += fl & H2O_HUFF_FAST_COUNT_MASK;
+                seen_char_types |= fl;
+                continue;
+            }
+            /* Either `src == src_end` or `avail >= 57 >= 30`, so all bits of any 13..30-bit code are buffered. */
+            huff_long_decode_result_t lr = huff_lookup_long(bitbuf);
+            if (H2O_UNLIKELY(lr.nbits == 0 || lr.nbits > avail))
+                return SIZE_MAX;
+            *dst++ = (char)lr.sym;
+            seen_char_types |= lr.flags;
+            bitbuf <<= lr.nbits;
+            avail -= lr.nbits;
+            continue;
+        }
+        /* All input bytes are buffered and `avail < H2O_HUFF_FAST_BITS`.
+         * Pad the empty low bits with 1s (EOS prefix): no code <= 7 bits consists solely of 1s, so a valid symbol followed by valid
+         * all-1 padding never forms a phantom second symbol; any non-1 padding or truncated code produces either `nb > avail` or
+         * hits the `avail > 7` check below (RFC 7541 Section 5.2). */
+        if (avail == 0)
+            break;
+        uint64_t padded = bitbuf | (~(uint64_t)0 >> avail);
+        size_t idx = (size_t)(padded >> (64 - H2O_HUFF_FAST_BITS));
+        uint8_t nb = huff_decode_fast_table[idx].nbits;
+        if (nb != 0) {
+            if (H2O_UNLIKELY(nb > avail))
+                return SIZE_MAX;
+            bitbuf <<= nb;
+            avail -= nb;
+            memcpy(dst, huff_decode_fast_table[idx].sym, 2);
+            uint8_t fl = huff_decode_fast_table[idx].flags;
+            dst += fl & H2O_HUFF_FAST_COUNT_MASK;
+            seen_char_types |= fl;
+        } else {
+            /* Since `nb == 0`, the top 10 bits of `padded` are all 1s; when `avail <= 7`, every remaining bit in `bitbuf` is
+             * guaranteed to be 1, which is valid RFC 7541 Section 5.2 EOS padding. */
+            if (avail > 7)
+                return SIZE_MAX;
+            break;
+        }
+    }
+
+    return huff_validate_decoded(_dst, dst, soft_errors, seen_char_types, is_name, err_desc);
+}
+
+size_t h2o_hpack_decode_huffman(char *_dst, unsigned *soft_errors, const uint8_t *src, size_t len, int is_name,
+                                const char **err_desc)
+{
+    H2O_BUILD_ASSERT(H2O_HUFF_FAST_BITS == 12);
+    H2O_BUILD_ASSERT(sizeof(h2o_huff_decode_fast_entry_t) == 4);
+    H2O_BUILD_ASSERT((H2O_HUFF_FAST_COUNT_MASK & (NGHTTP2_HUFF_INVALID_CHARS | NGHTTP2_HUFF_UPPER_CASE_CHAR |
+                                                  NGHTTP2_HUFF_INVALID_FOR_METHOD | NGHTTP2_HUFF_INVALID_FOR_PATH)) == 0);
+
+    if (len > 8)
+        return huff_decode_bulk(_dst, soft_errors, src, len, is_name, err_desc);
+
+    if (H2O_UNLIKELY(len == 0))
+        return huff_validate_decoded(_dst, _dst, soft_errors, 0, is_name, err_desc);
+
+    /* All 1..8 input bytes fit in one 64-bit register without reading past `src + len`.
+     * Store the inverted bits in `inv` with 0s in the empty low `64 - 8 * len` bits so that `~inv` has 1s (EOS prefix) in all
+     * empty low bits and stays 1-padded automatically as `inv <<= nb` consumes bits. */
+    uint64_t raw;
+    if (len >= 4) {
+        uint32_t hi = huff_load_be32(src);
+        uint32_t lo = huff_load_be32(src + len - 4);
+        raw = ((uint64_t)hi << 32) | ((uint64_t)lo << (64 - 8 * len));
+    } else {
+        raw = ((uint64_t)src[0] << 56) | ((uint64_t)src[len >> 1] << (56 - 8 * (len >> 1))) |
+              ((uint64_t)src[len - 1] << (64 - 8 * len));
+    }
+    uint64_t inv = (~raw) & (~(uint64_t)0 << (64 - 8 * len));
+    unsigned avail = (unsigned)(len * 8);
+    char *dst = _dst;
+    uint8_t seen_char_types = 0;
+
+    do {
+        size_t idx = (size_t)((~inv) >> (64 - H2O_HUFF_FAST_BITS));
+        uint8_t nb = huff_decode_fast_table[idx].nbits;
+        if (H2O_LIKELY(nb != 0)) {
+            if (H2O_UNLIKELY(nb > avail))
+                return SIZE_MAX;
+            inv <<= nb;
+            avail -= nb;
+            memcpy(dst, huff_decode_fast_table[idx].sym, 2);
+            uint8_t fl = huff_decode_fast_table[idx].flags;
+            dst += fl & H2O_HUFF_FAST_COUNT_MASK;
+            seen_char_types |= fl;
+        } else {
+            if (avail <= 7)
+                break;
+            huff_long_decode_result_t lr = huff_lookup_long(~inv);
+            if (H2O_UNLIKELY(lr.nbits == 0 || lr.nbits > avail))
+                return SIZE_MAX;
+            *dst++ = (char)lr.sym;
+            seen_char_types |= lr.flags;
+            inv <<= lr.nbits;
+            avail -= lr.nbits;
+        }
+    } while (avail != 0);
+
+    return huff_validate_decoded(_dst, dst, soft_errors, seen_char_types, is_name, err_desc);
 }
 
 /* validate a header name against https://tools.ietf.org/html/rfc7230#section-3.2,

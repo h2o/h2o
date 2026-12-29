@@ -929,6 +929,263 @@ static void test_response_size_limit(void)
     do_test_response_size_limit(max_value_len + 1, H2O_HTTP2_ERROR_INVALID_HEADER_CHAR);
 }
 
+static size_t encode_huffman_raw(uint8_t *dst, const uint8_t *src, size_t len, int append_eos, int pad_len, uint32_t pad_bits)
+{
+    uint64_t bits = 0;
+    unsigned nbits = 0;
+    size_t out_len = 0;
+
+    for (size_t i = 0; i < len; ++i) {
+        const nghttp2_huff_sym *sym = huff_sym_table + src[i];
+        bits = (bits << sym->nbits) | sym->code;
+        nbits += sym->nbits;
+        while (nbits >= 8) {
+            nbits -= 8;
+            dst[out_len++] = (uint8_t)(bits >> nbits);
+        }
+    }
+    if (append_eos) {
+        bits = (bits << 30) | 0x3fffffffu;
+        nbits += 30;
+        while (nbits >= 8) {
+            nbits -= 8;
+            dst[out_len++] = (uint8_t)(bits >> nbits);
+        }
+    }
+    if (pad_len >= 0) {
+        bits = (bits << pad_len) | (pad_bits & (((uint64_t)1 << pad_len) - 1));
+        nbits += (unsigned)pad_len;
+        while (nbits >= 8) {
+            nbits -= 8;
+            dst[out_len++] = (uint8_t)(bits >> nbits);
+        }
+    } else if (nbits > 0) {
+        unsigned pad = 8 - nbits;
+        bits = (bits << pad) | (((uint64_t)1 << pad) - 1);
+        dst[out_len++] = (uint8_t)bits;
+    }
+    return out_len;
+}
+
+static void test_decode_huffman_edge_cases(void)
+{
+    note("all 256 byte symbols round-trip and validation");
+    {
+        int all_ok = 1;
+        for (int sym = 0; sym < 256; ++sym) {
+            uint8_t raw[1] = {(uint8_t)sym};
+            uint8_t enc[8];
+            size_t el = encode_huffman_raw(enc, raw, 1, 0, -1, 0);
+            char *dst = h2o_mem_alloc(el * 2);
+            unsigned se_val = 0, se_ref_val = 0;
+            const char *err_desc = NULL;
+            size_t dl = h2o_hpack_decode_huffman(dst, &se_val, enc, el, 0, &err_desc);
+            h2o_hpack_validate_header_value(&se_ref_val, (const char *)raw, 1);
+            if (dl != 1 || (uint8_t)dst[0] != (uint8_t)sym || se_val != se_ref_val || err_desc != NULL)
+                all_ok = 0;
+
+            unsigned se_name = 0, se_ref_name = 0;
+            const char *ed_name = NULL, *ed_ref_name = NULL;
+            dl = h2o_hpack_decode_huffman(dst, &se_name, enc, el, 1, &ed_name);
+            int name_ok = (sym == ':') ? 1 : h2o_hpack_validate_header_name(&se_ref_name, (const char *)raw, 1, &ed_ref_name);
+            if (!name_ok) {
+                if (dl != SIZE_MAX || ed_name != ed_ref_name || se_name != 0)
+                    all_ok = 0;
+            } else {
+                if (dl != 1 || (uint8_t)dst[0] != (uint8_t)sym || se_name != se_ref_name || ed_name != NULL)
+                    all_ok = 0;
+            }
+            free(dst);
+        }
+        ok(all_ok);
+    }
+
+    note("exhaustive 1-byte inputs");
+    {
+        int all_ok = 1;
+        for (int b = 0; b < 256; ++b) {
+            uint8_t in[1] = {(uint8_t)b};
+            char dst[2];
+            unsigned se = 0x100u;
+            const char *ed = "sentinel";
+            size_t dl = h2o_hpack_decode_huffman(dst, &se, in, 1, 0, &ed);
+            /* Valid 1-byte inputs are exactly a 5..8-bit code followed by 0..3 trailing 1-bits */
+            int expected_sym = -1;
+            for (int sym = 0; sym < 256; ++sym) {
+                if (huff_sym_table[sym].nbits <= 8) {
+                    unsigned pad = 8 - huff_sym_table[sym].nbits;
+                    uint8_t enc_b = (uint8_t)((huff_sym_table[sym].code << pad) | ((1u << pad) - 1));
+                    if (enc_b == (uint8_t)b) {
+                        expected_sym = sym;
+                        break;
+                    }
+                }
+            }
+            if (expected_sym < 0) {
+                if (dl != SIZE_MAX || se != 0x100u || strcmp(ed, "sentinel") != 0)
+                    all_ok = 0;
+            } else {
+                unsigned exp_se = 0x100u;
+                char ch = (char)expected_sym;
+                h2o_hpack_validate_header_value(&exp_se, &ch, 1);
+                if (dl != 1 || (uint8_t)dst[0] != (uint8_t)expected_sym || se != exp_se)
+                    all_ok = 0;
+            }
+        }
+        ok(all_ok);
+    }
+
+    note("long symbols across main loop, drain, and tail boundaries");
+    {
+        static const uint8_t long_probes[] = {0, 1, 2, 9, 10, 13, 22, 36, 60, 91, 92, 94, 123, 127, 128, 153, 192, 199, 203, 255};
+        int all_ok = 1;
+        for (size_t pi = 0; pi < sizeof(long_probes); ++pi) {
+            for (size_t pre = 0; pre <= 24; ++pre) {
+                uint8_t raw[64], enc[160];
+                for (size_t j = 0; j < pre; ++j)
+                    raw[j] = (uint8_t)('a' + (j % 10));
+                raw[pre] = long_probes[pi];
+                for (size_t j = 0; j < 20; ++j)
+                    raw[pre + 1 + j] = (uint8_t)('0' + (j % 10));
+
+                /* long symbol at end and mid-stream */
+                size_t raw_lens[2] = {pre + 1, pre + 1 + 20};
+                for (int k = 0; k < 2; ++k) {
+                    size_t rl = raw_lens[k];
+                    size_t el = encode_huffman_raw(enc, raw, rl, 0, -1, 0);
+                    char *dst = h2o_mem_alloc(el * 2);
+                    unsigned se = 0, se_ref = 0;
+                    const char *ed = NULL;
+                    size_t dl = h2o_hpack_decode_huffman(dst, &se, enc, el, 0, &ed);
+                    h2o_hpack_validate_header_value(&se_ref, (const char *)raw, rl);
+                    if (dl != rl || memcmp(dst, raw, rl) != 0 || se != se_ref || ed != NULL)
+                        all_ok = 0;
+                    free(dst);
+                }
+
+                /* truncated long symbol at end: >= 8 remaining bits must fail; 1..7 leading 1-bits is valid EOS padding */
+                size_t el_end = encode_huffman_raw(enc, raw, pre + 1, 0, -1, 0);
+                size_t pre_bits = 0;
+                for (size_t j = 0; j < pre; ++j)
+                    pre_bits += huff_sym_table[raw[j]].nbits;
+                if (el_end > 1 && (el_end - 1) * 8 > pre_bits) {
+                    size_t rem_bits = (el_end - 1) * 8 - pre_bits;
+                    char *dst = h2o_mem_alloc((el_end - 1) * 2);
+                    unsigned se = 0;
+                    const char *ed = NULL;
+                    size_t dl = h2o_hpack_decode_huffman(dst, &se, enc, el_end - 1, 0, &ed);
+                    if (rem_bits >= 8) {
+                        if (dl != SIZE_MAX || se != 0 || ed != NULL)
+                            all_ok = 0;
+                    } else {
+                        if (dl != pre || memcmp(dst, raw, pre) != 0)
+                            all_ok = 0;
+                    }
+                    free(dst);
+                }
+
+                /* EOS in main loop, drain, and tail must fail */
+                size_t el_eos = encode_huffman_raw(enc, raw, pre, 1, -1, 0);
+                for (size_t z = 0; z < 24; ++z)
+                    enc[el_eos++] = 0x00;
+                char *dst = h2o_mem_alloc(el_eos * 2);
+                unsigned se = 0;
+                const char *ed = NULL;
+                if (h2o_hpack_decode_huffman(dst, &se, enc, el_eos, 0, &ed) != SIZE_MAX || se != 0 || ed != NULL)
+                    all_ok = 0;
+                if (h2o_hpack_decode_huffman(dst, &se, enc, el_eos - 24, 0, &ed) != SIZE_MAX || se != 0 || ed != NULL)
+                    all_ok = 0;
+                free(dst);
+            }
+        }
+        ok(all_ok);
+    }
+
+    note("padding, max-expansion 2*len bound, and 2-symbol flag merging");
+    {
+        /* max-expansion 5-bit repeated '0' for every length 1..40 with exact 2*len buffer */
+        int all_ok = 1;
+        for (size_t n = 1; n <= 40; ++n) {
+            uint8_t raw[40], enc[40];
+            memset(raw, '0', n);
+            size_t el = encode_huffman_raw(enc, raw, n, 0, -1, 0);
+            char *dst = h2o_mem_alloc(el * 2);
+            unsigned se = 0;
+            const char *ed = NULL;
+            size_t dl = h2o_hpack_decode_huffman(dst, &se, enc, el, 0, &ed);
+            if (dl != n || memcmp(dst, raw, n) != 0 || se != 0 || ed != NULL)
+                all_ok = 0;
+            /* appending an extra 0xff byte (>= 8 bits padding) must fail */
+            enc[el] = 0xff;
+            char *dst2 = h2o_mem_alloc((el + 1) * 2);
+            if (h2o_hpack_decode_huffman(dst2, &se, enc, el + 1, 0, &ed) != SIZE_MAX)
+                all_ok = 0;
+            free(dst);
+            free(dst2);
+        }
+        ok(all_ok);
+
+        /* non-1 padding (0-bit in padding) following valid symbol must fail */
+        {
+            uint8_t raw[1] = {'0'}; /* 5 bits -> 3 bits padding */
+            uint8_t enc[4];
+            char dst[8];
+            unsigned se = 0;
+            const char *ed = NULL;
+            size_t el = encode_huffman_raw(enc, raw, 1, 0, 3, 0x5); /* 101 instead of 111 */
+            ok(h2o_hpack_decode_huffman(dst, &se, enc, el, 0, &ed) == SIZE_MAX);
+            el = encode_huffman_raw(enc, raw, 1, 0, 3, 0x0); /* 000 instead of 111 */
+            ok(h2o_hpack_decode_huffman(dst, &se, enc, el, 0, &ed) == SIZE_MAX);
+            /* 10-bit padding of all 1s after a 6-bit code must fail */
+            uint8_t raw6[1] = {'-'}; /* 6 bits + 10 ones = 16 bits */
+            el = encode_huffman_raw(enc, raw6, 1, 0, 10, 0x3ffu);
+            ok(h2o_hpack_decode_huffman(dst, &se, enc, el, 0, &ed) == SIZE_MAX);
+        }
+
+        /* 2-symbol fast entry combining valid sym0 ('a', 5b) + uppercase sym1 ('A', 6b) */
+        {
+            uint8_t enc[8];
+            char dst[16];
+            unsigned se = 0;
+            const char *ed = NULL;
+            size_t el = encode_huffman_raw(enc, (const uint8_t *)H2O_STRLIT("aA"), 0, -1, 0);
+            ok(h2o_hpack_decode_huffman(dst, &se, enc, el, 1, &ed) == SIZE_MAX);
+            ok(ed == h2o_hpack_err_found_upper_case_in_header_name);
+
+            /* pseudo-header ':A' skips header-name rejection during Huffman decode */
+            se = 0;
+            ed = NULL;
+            el = encode_huffman_raw(enc, (const uint8_t *)H2O_STRLIT(":A"), 0, -1, 0);
+            ok(h2o_hpack_decode_huffman(dst, &se, enc, el, 1, &ed) == 2);
+            ok(memcmp(dst, ":A", 2) == 0);
+            ok(se == 0 && ed == NULL);
+        }
+
+        /* validation flags merged inside the >= 16-byte main loop (fast 2-symbol path) */
+        {
+            uint8_t enc[64];
+            char dst[128];
+            unsigned se = 0;
+            const char *ed = NULL;
+            size_t el = encode_huffman_raw(
+                enc, (const uint8_t *)H2O_STRLIT("x-Upper-header-name-long-enough-to-enter-main-loop-123456"), 0, -1, 0);
+            ok(el >= 16);
+            ok(h2o_hpack_decode_huffman(dst, &se, enc, el, 1, &ed) == SIZE_MAX);
+            ok(ed == h2o_hpack_err_found_upper_case_in_header_name);
+
+            se = 0;
+            ed = NULL;
+            el = encode_huffman_raw(enc, (const uint8_t *)H2O_STRLIT("a b-long-value-long-enough-to-enter-main-loop-1234567890"), 0,
+                                    -1, 0);
+            ok(el >= 16);
+            size_t dl = h2o_hpack_decode_huffman(dst, &se, enc, el, 0, &ed);
+            ok(dl == sizeof("a b-long-value-long-enough-to-enter-main-loop-1234567890") - 1);
+            ok(se == (H2O_HPACK_SOFT_ERROR_BIT_INVALID_METHOD | H2O_HPACK_SOFT_ERROR_BIT_INVALID_PATH));
+            ok(ed == NULL);
+        }
+    }
+}
+
 void test_lib__http2__hpack(void)
 {
     subtest("hpack", test_hpack);
@@ -941,4 +1198,5 @@ void test_lib__http2__hpack(void)
     subtest("pseudo-header-chars", test_pseudo_header_chars);
     subtest("response-content-length", test_response_content_length);
     subtest("response-size-limit", test_response_size_limit);
+    subtest("decode-huffman-edge-cases", test_decode_huffman_edge_cases);
 }

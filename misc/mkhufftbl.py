@@ -33,9 +33,9 @@
 # NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE, NGHTTP2_HUFF_UPPER_CASE_CHAR,
 # NGHTTP2_HUFF_INVALID_FOR_METHOD and NGHTTP2_HUFF_INVALID_FOR_PATH.
 #
-# This script reads Huffman Code table [1] and generates symbol table
-# and decoding tables in C language.  The resulting code is used in
-# lib/nghttp2_hd_huffman.h and lib/nghttp2_hd_huffman_data.c
+# This script reads Huffman Code table [1] and generates the encoding symbol
+# table (huff_sym_table) and 12-bit multi-symbol + canonical long-symbol
+# decoding tables in C language for lib/http2/hpack_huffman_table.h.
 #
 # [1] http://http2.github.io/http2-spec/compression.html
 
@@ -363,20 +363,11 @@ class Node:
         self.term = term
         self.left = None
         self.right = None
-        self.trans = []
-        self.id = None
-        self.accept = False
 
 class Context:
 
     def __init__(self):
-        self.next_id_ = 0
         self.root = Node()
-
-    def next_id(self):
-        id = self.next_id_
-        self.next_id_ += 1
-        return id
 
 def _add(node, sym, bits):
     if len(bits) == 0:
@@ -396,100 +387,106 @@ def _add(node, sym, bits):
 def huffman_tree_add(ctx, sym, bits):
     _add(ctx.root, sym, bits)
 
-def _set_node_id(ctx, node, prefix):
-    if node.term is not None:
-        return
-    if len(prefix) <= 7 and [1] * len(prefix) == prefix:
-        node.accept = True
-    node.id = ctx.next_id()
-    _set_node_id(ctx, node.left, prefix + [0])
-    _set_node_id(ctx, node.right, prefix + [1])
-
-def huffman_tree_set_node_id(ctx):
-    _set_node_id(ctx, ctx.root, [])
-
-def _traverse(node, sym, start_node, root, left):
-    if left == 0:
-        if sym == 256:
-            sym = None
-            node = None
-        start_node.trans.append((node, sym))
-        return
-
-    if node.term is not None:
-        node = root
-
-    def go(node):
-        if node.term is not None:
-            assert sym is None
-            nsym = node.term
-        else:
-            nsym = sym
-
-        _traverse(node, nsym, start_node, root, left - 1)
-
-    go(node.left)
-    go(node.right)
-
-def _build_transition_table(ctx, node):
-    if node is None:
-        return
-    _traverse(node, None, node, ctx.root, 4)
-    _build_transition_table(ctx, node.left)
-    _build_transition_table(ctx, node.right)
-
-def huffman_tree_build_transition_table(ctx):
-    _build_transition_table(ctx, ctx.root)
-
-NGHTTP2_HUFF_ACCEPTED = 1
-NGHTTP2_HUFF_SYM = 1 << 1
-NGHTTP2_HUFF_FAIL = 1 << 2
+H2O_HUFF_FAST_BITS = 12
+H2O_HUFF_FAST_COUNT_MASK = 3
 NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME = 1 << 3
 NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE = 1 << 4
 NGHTTP2_HUFF_UPPER_CASE_CHAR = 1 << 5
 NGHTTP2_HUFF_INVALID_FOR_METHOD = 1 << 6
 NGHTTP2_HUFF_INVALID_FOR_PATH = 1 << 7
 
-def _print_transition_table(node):
-    if node.term is not None:
-        return
-    print('/* {} */'.format(node.id))
-    print('{')
-    for nd, sym in node.trans:
-        flags = 0
-        if sym is None:
-            out = 0
-        else:
-            out = sym
-            flags |= NGHTTP2_HUFF_SYM
-            if not valid_h2_field_name_char[sym]:
-                flags |= NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME
-            if not valid_h2_field_value_char[sym]:
-                flags |= NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE
-            if sym >= ord('A') and sym <= ord('Z'):
-                flags |= NGHTTP2_HUFF_UPPER_CASE_CHAR
-            if not valid_method_char[sym]:
-                flags |= NGHTTP2_HUFF_INVALID_FOR_METHOD
-            if invalid_path_char[sym]:
-                flags |= NGHTTP2_HUFF_INVALID_FOR_PATH
-        if nd is None:
-            id = 0
-            flags |= NGHTTP2_HUFF_FAIL
-        else:
-            id = nd.id
-            if id is None:
-                # if nd.id is None, it is a leaf node
-                id = 0
-                flags |= NGHTTP2_HUFF_ACCEPTED
-            elif nd.accept:
-                flags |= NGHTTP2_HUFF_ACCEPTED
-        print('  {{{}, 0x{:02x}, {}}},'.format(id, flags, out))
-    print('},')
-    _print_transition_table(node.left)
-    _print_transition_table(node.right)
 
-def huffman_tree_print_transition_table(ctx):
-    _print_transition_table(ctx.root)
+def sym_validation_flags(sym):
+    flags = 0
+    if not valid_h2_field_name_char[sym]:
+        flags |= NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME
+    if not valid_h2_field_value_char[sym]:
+        flags |= NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE
+    if sym >= ord('A') and sym <= ord('Z'):
+        flags |= NGHTTP2_HUFF_UPPER_CASE_CHAR
+    if not valid_method_char[sym]:
+        flags |= NGHTTP2_HUFF_INVALID_FOR_METHOD
+    if invalid_path_char[sym]:
+        flags |= NGHTTP2_HUFF_INVALID_FOR_PATH
+    return flags
+
+
+def build_fast_table(ctx):
+    table = []
+    for v in range(1 << H2O_HUFF_FAST_BITS):
+        node = ctx.root
+        emitted = []
+        used = 0
+        for i in range(H2O_HUFF_FAST_BITS - 1, -1, -1):
+            bit = (v >> i) & 1
+            node = node.left if bit == 0 else node.right
+            assert node is not None
+            if node.term is not None:
+                assert node.term < 256
+                emitted.append(node.term)
+                used = H2O_HUFF_FAST_BITS - i
+                node = ctx.root
+        if len(emitted) == 0:
+            table.append((0, 0, 0, 0))
+        elif len(emitted) == 1:
+            s0 = emitted[0]
+            assert 5 <= used <= H2O_HUFF_FAST_BITS
+            table.append((s0, 0, sym_validation_flags(s0) | 1, used))
+        else:
+            assert len(emitted) == 2
+            s0, s1 = emitted[0], emitted[1]
+            assert 10 <= used <= H2O_HUFF_FAST_BITS
+            table.append((s0, s1, sym_validation_flags(s0) | sym_validation_flags(s1) | 2, used))
+    return table
+
+
+def build_long_tables(symbol_tbl):
+    by_len = {}
+    for sym in range(257):
+        nbits, code_hex = symbol_tbl[sym]
+        code = int(code_hex, 16)
+        by_len.setdefault(nbits, []).append((code, sym))
+
+    # Verify strict canonical ordering across all 257 RFC 7541 symbols
+    expected_code = 0
+    prev_len = 0
+    for nbits in sorted(by_len.keys()):
+        items = sorted(by_len[nbits])
+        if prev_len:
+            expected_code <<= (nbits - prev_len)
+        for code, _ in items:
+            assert code == expected_code
+            expected_code += 1
+        prev_len = nbits
+
+    buckets = []
+    long_syms = []
+    prev_max30 = None
+    for nbits in sorted(by_len.keys()):
+        if nbits <= H2O_HUFF_FAST_BITS:
+            continue
+        items = [(c, s) for c, s in sorted(by_len[nbits]) if s < 256]
+        if not items:
+            continue
+        first_code = items[0][0]
+        last_code = items[-1][0]
+        min_val30 = first_code << (30 - nbits)
+        max_val30 = (last_code << (30 - nbits)) | ((1 << (30 - nbits)) - 1)
+        if prev_max30 is None:
+            assert min_val30 == (0xffc << (30 - H2O_HUFF_FAST_BITS))
+        else:
+            assert min_val30 == prev_max30 + 1
+        prev_max30 = max_val30
+        base_idx = len(long_syms)
+        buckets.append((max_val30, first_code, nbits, base_idx))
+        for _, sym in items:
+            long_syms.append((sym, sym_validation_flags(sym)))
+
+    # EOS (0x3fffffff) is excluded right after the final bucket
+    assert prev_max30 == 0x3ffffffe
+    assert len(long_syms) <= 256
+    return buckets, long_syms
+
 
 if __name__ == '__main__':
     ctx = Context()
@@ -504,16 +501,17 @@ if __name__ == '__main__':
             code = m.group(3)
             nbits = int(m.group(4))
             if len(code) > 8:
-                raise Error('Code is more than 4 bytes long')
-            assert(len(bits) == nbits)
+                raise ValueError('Code is more than 4 bytes long')
+            assert len(bits) == nbits
+            assert int(bits, 2) == int(code, 16)
             symbol_tbl[sym] = (nbits, code)
             huffman_tree_add(ctx, sym, bits)
 
-    huffman_tree_set_node_id(ctx)
-    huffman_tree_build_transition_table(ctx)
+    fast_table = build_fast_table(ctx)
+    long_buckets, long_syms = build_long_tables(symbol_tbl)
 
     print('''\
-// !!! DO NOT EDIT !!! Generated by misc/mkhufftbl.c
+// !!! DO NOT EDIT !!! Generated by misc/mkhufftbl.py
 /*
  * The MIT License
  *
@@ -559,10 +557,10 @@ static const nghttp2_huff_sym huff_sym_table[] = {''')
     print('')
 
     print('''\
+#define H2O_HUFF_FAST_BITS {}
+
 typedef enum {{
-  NGHTTP2_HUFF_ACCEPTED = {},
-  NGHTTP2_HUFF_SYM = {},
-  NGHTTP2_HUFF_FAIL = {},
+  H2O_HUFF_FAST_COUNT_MASK = {},
   NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME = {},
   NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE = {},
   NGHTTP2_HUFF_UPPER_CASE_CHAR = {},
@@ -570,17 +568,44 @@ typedef enum {{
   NGHTTP2_HUFF_INVALID_FOR_PATH = {},
 #define NGHTTP2_HUFF_INVALID_CHARS (NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME | NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE)
 }} nghttp2_huff_decode_flag;
-'''.format(NGHTTP2_HUFF_ACCEPTED, NGHTTP2_HUFF_SYM, NGHTTP2_HUFF_FAIL, NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME, NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE, NGHTTP2_HUFF_UPPER_CASE_CHAR, NGHTTP2_HUFF_INVALID_FOR_METHOD, NGHTTP2_HUFF_INVALID_FOR_PATH))
+'''.format(H2O_HUFF_FAST_BITS, H2O_HUFF_FAST_COUNT_MASK, NGHTTP2_HUFF_INVALID_FOR_HEADER_NAME,
+           NGHTTP2_HUFF_INVALID_FOR_HEADER_VALUE, NGHTTP2_HUFF_UPPER_CASE_CHAR, NGHTTP2_HUFF_INVALID_FOR_METHOD,
+           NGHTTP2_HUFF_INVALID_FOR_PATH))
 
     print('''\
 typedef struct {
-  uint8_t state;
+  uint8_t sym[2];
   uint8_t flags;
+  uint8_t nbits;
+} h2o_huff_decode_fast_entry_t;
+
+typedef struct {
+  uint32_t max_val30;
+  uint32_t first_code;
+  uint8_t nbits;
+  uint8_t base_idx;
+} h2o_huff_decode_long_bucket_t;
+
+typedef struct {
   uint8_t sym;
-} nghttp2_huff_decode;
+  uint8_t flags;
+} h2o_huff_decode_long_sym_t;
 ''')
 
-    print('''\
-static const nghttp2_huff_decode huff_decode_table[][16] = {''')
-    huffman_tree_print_transition_table(ctx)
+    print('static const h2o_huff_decode_fast_entry_t huff_decode_fast_table[{}] = {{'.format(len(fast_table)))
+    for i, (s0, s1, flags, nbits) in enumerate(fast_table):
+        print('  {{{{{}, {}}}, 0x{:02x}, {}}}{}'.format(s0, s1, flags, nbits, ',' if i + 1 < len(fast_table) else ''))
+    print('};')
+    print('')
+
+    print('static const h2o_huff_decode_long_bucket_t huff_decode_long_buckets[{}] = {{'.format(len(long_buckets)))
+    for i, (max_val30, first_code, nbits, base_idx) in enumerate(long_buckets):
+        print('  {{0x{:08x}u, 0x{:08x}u, {}, {}}}{}'.format(
+            max_val30, first_code, nbits, base_idx, ',' if i + 1 < len(long_buckets) else ''))
+    print('};')
+    print('')
+
+    print('static const h2o_huff_decode_long_sym_t huff_decode_long_syms[{}] = {{'.format(len(long_syms)))
+    for i, (sym, flags) in enumerate(long_syms):
+        print('  {{{}, 0x{:02x}}}{}'.format(sym, flags, ',' if i + 1 < len(long_syms) else ''))
     print('};')
