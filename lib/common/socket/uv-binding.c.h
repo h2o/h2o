@@ -442,6 +442,8 @@ static void on_timeout(uv_timer_t *uv_timer)
 {
     h2o_timer_t *timer = uv_timer->data;
     timer->is_linked = 0;
+    timer->uv_timer = NULL;
+    uv_close((uv_handle_t *)uv_timer, (uv_close_cb)free);
     timer->cb(timer);
 }
 
