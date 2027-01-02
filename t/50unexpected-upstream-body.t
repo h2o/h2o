@@ -69,7 +69,7 @@ sub doit {
                 my $body = nc_get($server, '/infinite-stream');
                 alarm(0);
                 ok $killed, 'SIGKILL sent';
-                like $body, qr/0\r\n\r\n$/is, 'chunked eos';
+                unlike $body, qr/0\r\n\r\n$/is, 'no chunked eos';
             };
         }
     };
@@ -100,7 +100,7 @@ sub doit {
                 alarm(1);
                 my ($body_size, $info) = nghttp_get($server, '/infinite-stream');
                 alarm(0);
-                unlike $info, qr/RST_STREAM/is, 'no RST_STREAM';
+                like $info, qr/RST_STREAM/is, 'RST_STREAM';
             };
         }
     };
