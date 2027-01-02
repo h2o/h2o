@@ -73,7 +73,9 @@ sub doit {
         $err_string = qr{(?:left intact|was not closed cleanly)};
     }
 
-    doone($cmd, $resp_preface."1\r\na", "left intact", "HTTP/$proto curl reports a clean connection on missing \\r\\n0\\r\\n");
+    doone($cmd, $resp_preface."5\r\nhello\r\n", $err_string, "HTTP/$proto curl reports a broken connection on missing terminator");
+
+    doone($cmd, $resp_preface."1\r\na", $err_string, "HTTP/$proto curl reports a broken connection on truncated chunk body");
 
     doone($cmd, $resp_preface, $err_string, "HTTP/$proto curl reports a broken connection when upstream sent no chunks");
 
