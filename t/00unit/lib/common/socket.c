@@ -236,6 +236,33 @@ static void test_zerocopy_buffers_random(void)
 #undef RAND
 }
 
+#if H2O_USE_LIBUV
+static int timer_fired;
+static void test_timer_cb(h2o_timer_t *timer)
+{
+    ++timer_fired;
+    ok(timer->uv_timer == NULL);
+}
+
+static void test_timer_handle_freed_after_fire(void)
+{
+    uv_loop_t loop;
+    h2o_timer_t timer;
+
+    uv_loop_init(&loop);
+    h2o_timer_init(&timer, test_timer_cb);
+    h2o_timer_link(&loop, 0, &timer);
+    ok(timer.uv_timer != NULL);
+    while (timer_fired == 0)
+        uv_run(&loop, UV_RUN_ONCE);
+    ok(timer.uv_timer == NULL);
+    h2o_timer_unlink(&timer);
+    while (uv_loop_alive(&loop))
+        uv_run(&loop, UV_RUN_ONCE);
+    ok(uv_loop_close(&loop) == 0);
+}
+#endif
+
 void test_lib__common__socket_c(void)
 {
     subtest("on_alpn_select", test_on_alpn_select);
@@ -243,4 +270,7 @@ void test_lib__common__socket_c(void)
     subtest("prepare_for_latency_optimization", test_prepare_for_latency_optimization);
     subtest("zerocopy_buffers", test_zerocopy_buffers);
     subtest("zerocopy_buffers_random", test_zerocopy_buffers_random);
+#if H2O_USE_LIBUV
+    subtest("timer_handle_freed_after_fire", test_timer_handle_freed_after_fire);
+#endif
 }
