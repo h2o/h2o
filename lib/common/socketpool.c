@@ -47,6 +47,11 @@ struct pool_entry_t {
     uint64_t added_at;
 };
 
+struct st_h2o_socketpool_address_t {
+    struct sockaddr_storage sa;
+    socklen_t len;
+};
+
 struct st_h2o_socketpool_connect_request_t {
     void *data;
     h2o_socketpool_connect_cb cb;
@@ -57,6 +62,9 @@ struct st_h2o_socketpool_connect_request_t {
     h2o_multithread_receiver_t *getaddr_receiver;
     h2o_socketpool_target_t *selected_target;
     size_t remaining_try_count;
+    struct st_h2o_socketpool_address_t *addrs;
+    size_t num_addrs;
+    size_t next_addr;
     struct {
         char *tried;
     } lb;
@@ -69,6 +77,7 @@ struct on_close_data_t {
 };
 
 static void start_connect(h2o_socketpool_connect_request_t *req, struct sockaddr *addr, socklen_t addrlen);
+static void retry_connect(h2o_socketpool_connect_request_t *req, const char *errstr);
 static void on_getaddr(h2o_hostinfo_getaddr_req_t *getaddr_req, const char *errstr, struct addrinfo *res, void *_req);
 
 static void destroy_detached(struct pool_entry_t *entry)
@@ -306,6 +315,7 @@ static void call_connect_cb(h2o_socketpool_connect_request_t *req, const char *e
     if (req->lb.tried != NULL) {
         free(req->lb.tried);
     }
+    free(req->addrs);
 
     free(req);
 
@@ -314,9 +324,27 @@ static void call_connect_cb(h2o_socketpool_connect_request_t *req, const char *e
     cb(sock, errstr, data, &selected_target->url);
 }
 
+static void acquire_slot(h2o_socketpool_connect_request_t *req)
+{
+    __sync_add_and_fetch(&req->selected_target->_shared.leased_count, 1);
+    /* FIXME respect `capacity` */
+    __sync_add_and_fetch(&req->pool->_shared.count, 1);
+}
+
+static void release_slot(h2o_socketpool_connect_request_t *req)
+{
+    __sync_sub_and_fetch(&req->selected_target->_shared.leased_count, 1);
+    __sync_sub_and_fetch(&req->pool->_shared.count, 1);
+}
+
 static void try_connect(h2o_socketpool_connect_request_t *req)
 {
     h2o_socketpool_target_t *target;
+
+    free(req->addrs);
+    req->addrs = NULL;
+    req->num_addrs = 0;
+    req->next_addr = 0;
 
     req->remaining_try_count--;
 
@@ -332,9 +360,7 @@ static void try_connect(h2o_socketpool_connect_request_t *req)
         req->selected_target = req->pool->targets.entries[selected];
     }
     target = req->selected_target;
-    __sync_add_and_fetch(&target->_shared.leased_count, 1);
-    /* FIXME respect `capacity` */
-    __sync_add_and_fetch(&req->pool->_shared.count, 1);
+    acquire_slot(req);
 
     switch (target->type) {
     case H2O_SOCKETPOOL_TYPE_NAMED:
@@ -375,20 +401,18 @@ static void on_connect(h2o_socket_t *sock, const char *err)
     if (err != NULL) {
         h2o_socket_close(sock);
         req->sock = NULL;
-        if (req->remaining_try_count > 0) {
-            try_connect(req);
-            return;
-        }
-    } else {
-        h2o_url_t *target_url = &req->selected_target->url;
-        if (target_url->scheme->is_ssl) {
-            assert(req->pool->_ssl_ctx != NULL && "h2o_socketpool_set_ssl_ctx must be called for a pool that contains SSL target");
-            h2o_socket_ssl_handshake(sock, req->pool->_ssl_ctx, target_url->host.base, req->alpn_protos, on_handshake_complete);
-            return;
-        }
+        retry_connect(req, err);
+        return;
     }
 
-    call_connect_cb(req, err);
+    h2o_url_t *target_url = &req->selected_target->url;
+    if (target_url->scheme->is_ssl) {
+        assert(req->pool->_ssl_ctx != NULL && "h2o_socketpool_set_ssl_ctx must be called for a pool that contains SSL target");
+        h2o_socket_ssl_handshake(sock, req->pool->_ssl_ctx, target_url->host.base, req->alpn_protos, on_handshake_complete);
+        return;
+    }
+
+    call_connect_cb(req, NULL);
 }
 
 static void on_close(void *data)
@@ -406,13 +430,8 @@ static void start_connect(h2o_socketpool_connect_request_t *req, struct sockaddr
 
     req->sock = h2o_socket_connect(req->loop, addr, addrlen, on_connect, NULL);
     if (req->sock == NULL) {
-        __sync_sub_and_fetch(&req->selected_target->_shared.leased_count, 1);
-        __sync_sub_and_fetch(&req->pool->_shared.count, 1);
-        if (req->remaining_try_count > 0) {
-            try_connect(req);
-            return;
-        }
-        call_connect_cb(req, h2o_socket_error_conn_fail);
+        release_slot(req);
+        retry_connect(req, h2o_socket_error_conn_fail);
         return;
     }
     close_data = h2o_mem_alloc(sizeof(*close_data));
@@ -423,6 +442,19 @@ static void start_connect(h2o_socketpool_connect_request_t *req, struct sockaddr
     req->sock->on_close.data = close_data;
 }
 
+static void retry_connect(h2o_socketpool_connect_request_t *req, const char *errstr)
+{
+    if (req->addrs != NULL && req->next_addr < req->num_addrs) {
+        struct st_h2o_socketpool_address_t *addr = req->addrs + req->next_addr++;
+        acquire_slot(req);
+        start_connect(req, (struct sockaddr *)&addr->sa, addr->len);
+    } else if (req->remaining_try_count > 0) {
+        try_connect(req);
+    } else {
+        call_connect_cb(req, errstr);
+    }
+}
+
 static void on_getaddr(h2o_hostinfo_getaddr_req_t *getaddr_req, const char *errstr, struct addrinfo *res, void *_req)
 {
     h2o_socketpool_connect_request_t *req = _req;
@@ -431,18 +463,41 @@ static void on_getaddr(h2o_hostinfo_getaddr_req_t *getaddr_req, const char *errs
     req->getaddr_req = NULL;
 
     if (errstr != NULL) {
-        __sync_sub_and_fetch(&req->selected_target->_shared.leased_count, 1);
-        __sync_sub_and_fetch(&req->pool->_shared.count, 1);
-        if (req->remaining_try_count > 0) {
-            try_connect(req);
-            return;
-        }
-        call_connect_cb(req, errstr);
+        release_slot(req);
+        retry_connect(req, errstr);
         return;
     }
 
     struct addrinfo *selected = h2o_hostinfo_select_one(res);
-    start_connect(req, selected->ai_addr, selected->ai_addrlen);
+    size_t num_addrs = 0, i = 0, selected_idx = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (ai->ai_addr != NULL && ai->ai_addrlen >= sizeof(sa_family_t) && ai->ai_addrlen <= sizeof(req->addrs[0].sa))
+            ++num_addrs;
+    }
+    if (num_addrs == 0) {
+        release_slot(req);
+        retry_connect(req, h2o_socket_error_conn_fail);
+        return;
+    }
+    req->addrs = h2o_mem_alloc(sizeof(*req->addrs) * num_addrs);
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (ai->ai_addr == NULL || ai->ai_addrlen < sizeof(sa_family_t) || ai->ai_addrlen > sizeof(req->addrs[0].sa))
+            continue;
+        if (ai == selected)
+            selected_idx = i;
+        memset(&req->addrs[i].sa, 0, sizeof(req->addrs[i].sa));
+        memcpy(&req->addrs[i].sa, ai->ai_addr, ai->ai_addrlen);
+        req->addrs[i].len = ai->ai_addrlen;
+        ++i;
+    }
+    req->num_addrs = num_addrs;
+    if (selected_idx != 0) {
+        struct st_h2o_socketpool_address_t tmp = req->addrs[0];
+        req->addrs[0] = req->addrs[selected_idx];
+        req->addrs[selected_idx] = tmp;
+    }
+    release_slot(req);
+    retry_connect(req, h2o_socket_error_conn_fail);
 }
 
 static h2o_socketpool_target_t *lookup_target(h2o_socketpool_t *pool, h2o_url_t *url)
@@ -577,6 +632,7 @@ void h2o_socketpool_cancel_connect(h2o_socketpool_connect_request_t *req)
         h2o_socket_close(req->sock);
     if (req->lb.tried != NULL)
         free(req->lb.tried);
+    free(req->addrs);
     free(req);
 }
 
