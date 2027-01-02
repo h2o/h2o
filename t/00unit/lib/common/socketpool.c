@@ -230,6 +230,59 @@ static void test_cancel_resolving_after_refused(void)
     h2o_socketpool_dispose(&pool);
 }
 
+static void test_fallback_to_next_address(void)
+{
+    char numeric_url[64], url[64];
+    int listen_fd = open_listener(numeric_url, sizeof(numeric_url));
+    unsigned port;
+    if (sscanf(numeric_url, "http://127.0.0.1:%u/", &port) != 1 || port > UINT16_MAX)
+        h2o_fatal("failed to parse listener URL");
+    snprintf(url, sizeof(url), "http://localhost:%u/", port);
+
+    h2o_socketpool_t pool;
+    struct connect_result_t result = {0};
+    init_pool(&pool, (const char *[]){url}, 1);
+
+    struct sockaddr_in bad = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(1)};
+    struct sockaddr_in good = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(port)};
+    struct addrinfo good_ai = {
+        .ai_family = AF_INET, .ai_socktype = SOCK_STREAM, .ai_addr = (void *)&good, .ai_addrlen = sizeof(good)};
+    struct addrinfo bad_ai = {
+        .ai_family = AF_INET, .ai_socktype = SOCK_STREAM, .ai_addr = (void *)&bad, .ai_addrlen = sizeof(bad), .ai_next = &good_ai};
+
+    h2o_socketpool_connect_request_t *req = h2o_mem_alloc(sizeof(*req));
+    *req = (h2o_socketpool_connect_request_t){.data = &result,
+                                              .cb = on_connect_cb,
+                                              .pool = &pool,
+                                              .loop = test_loop,
+                                              .selected_target = pool.targets.entries[0],
+                                              .remaining_try_count = 0};
+    req->alpn_protos = h2o_iovec_init(NULL, 0);
+    __sync_add_and_fetch(&req->selected_target->_shared.leased_count, 1);
+    __sync_add_and_fetch(&pool._shared.count, 1);
+
+    unsigned seed = 0;
+    for (;; ++seed) {
+        srand(seed);
+        if (rand() % 2 == 0)
+            break;
+    }
+    srand(seed);
+    on_getaddr(NULL, NULL, &bad_ai, req);
+
+    while (!result.called)
+        run_loop_once();
+    ok(result.errstr == NULL);
+    ok(result.sock != NULL);
+    if (result.sock != NULL) {
+        h2o_socket_close(result.sock);
+        ok(counters_are_zero(&pool));
+    }
+
+    h2o_socketpool_dispose(&pool);
+    close(listen_fd);
+}
+
 void test_lib__common__socketpool_c(void)
 {
     /* the receiver is never unregistered, as the result of a cancelled name resolution may arrive later */
@@ -241,4 +294,5 @@ void test_lib__common__socketpool_c(void)
     subtest("dead_pooled_socket", test_dead_pooled_socket);
     subtest("cancel_connecting", test_cancel_connecting);
     subtest("cancel_resolving_after_refused", test_cancel_resolving_after_refused);
+    subtest("fallback_to_next_address", test_fallback_to_next_address);
 }
