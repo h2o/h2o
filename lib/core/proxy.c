@@ -406,7 +406,9 @@ static void do_send(struct rp_generator_t *self)
                                        self->src_req->preferred_chunk_size);
 
     if (self->last_content_before_send != NULL && vecs[0].len == self->sending.buf->size &&
-        self->last_content_before_send->size == 0) {
+        self->last_content_before_send->size == 0 &&
+        (self->had_body_error || !h2o_pipe_sender_in_use(&self->pipe_sender) ||
+         self->body_bytes_read == self->pipe_sender.bytes_sent + vecs[0].len)) {
         veccnt = vecs[0].len != 0 ? 1 : 0;
         ststate = self->had_body_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL;
     } else {
